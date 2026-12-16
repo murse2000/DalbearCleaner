@@ -127,6 +127,7 @@ pub struct Shared {
     pub update_check_requested: AtomicBool,
     pub update_busy: AtomicBool,
     pub autostart_busy: AtomicBool,
+    pub auto_clean_paused: AtomicBool,
     autostart_outcome: Mutex<Option<AutostartOutcome>>,
     clean_request: Mutex<Option<CleanRequest>>,
     clean_cv: Condvar,
@@ -146,6 +147,7 @@ impl Shared {
             update_check_requested: AtomicBool::new(false),
             update_busy: AtomicBool::new(false),
             autostart_busy: AtomicBool::new(false),
+            auto_clean_paused: AtomicBool::new(false),
             autostart_outcome: Mutex::new(None),
             clean_request: Mutex::new(None),
             clean_cv: Condvar::new(),
@@ -242,6 +244,15 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
+    }
+
+    /// Toggle the session-only auto clean pause and return the new state.
+    pub fn toggle_auto_pause(&self) -> bool {
+        todo!()
+    }
+
+    pub fn is_auto_paused(&self) -> bool {
+        todo!()
     }
 }
 
@@ -434,6 +445,13 @@ impl App {
         let initial = self.shared.current_metrics();
         self.ui.update_metrics(&initial);
         self.ui.set_last_report("아직 정리 기록이 없습니다");
+        let history_snapshot = self
+            .shared
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.ui.refresh_history(&history_snapshot);
 
         if self.updated_from.is_some() {
             unsafe {
@@ -729,6 +747,35 @@ impl App {
         self.balloon("설정 저장 실패", &text, NIIF_ERROR);
     }
 
+    fn clear_history(&mut self) {
+        if !confirm(self.hwnd, "정리 기록을 모두 지우시겠습니까?", "기록 지우기")
+        {
+            return;
+        }
+        let (previous, snapshot) = {
+            let mut guard = self
+                .shared
+                .history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let previous = guard.clone();
+            guard.clear();
+            (previous, guard.clone())
+        };
+        if let Err(err) = history::save(&snapshot) {
+            log::error(&format!("정리 기록 저장 실패: {err}"));
+            *self
+                .shared
+                .history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = previous.clone();
+            let text = format!("정리 기록을 저장하지 못했습니다.\n{err}");
+            self.balloon("기록 저장 실패", &text, NIIF_ERROR);
+            return;
+        }
+        self.ui.refresh_history(&snapshot);
+    }
+
     fn on_command(&mut self, wparam: WPARAM, _lparam: LPARAM) {
         let id = wparam.0 & 0xFFFF;
         let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -742,6 +789,16 @@ impl App {
             ui::ID_NAV_SETTINGS => {
                 if code == BN_CLICKED {
                     self.ui.set_page(Page::Settings);
+                }
+            }
+            ui::ID_NAV_HISTORY => {
+                if code == BN_CLICKED {
+                    self.ui.set_page(Page::History);
+                }
+            }
+            ui::ID_BTN_HISTORY_CLEAR => {
+                if code == BN_CLICKED {
+                    self.clear_history();
                 }
             }
             ui::ID_BTN_CLEAN => {
@@ -949,6 +1006,14 @@ impl App {
             self.exit_app();
             return;
         }
+
+        let history_snapshot = self
+            .shared
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.ui.refresh_history(&history_snapshot);
 
         if let Some(report) = report {
             let time = local_time_hms();
@@ -1765,6 +1830,16 @@ mod tests {
             notes: String::new(),
             html_url: String::new(),
         })
+    }
+
+    #[test]
+    fn auto_pause_toggle_returns_new_state() {
+        let shared = Shared::new(Config::default());
+        assert!(!shared.is_auto_paused());
+        assert!(shared.toggle_auto_pause());
+        assert!(shared.is_auto_paused());
+        assert!(!shared.toggle_auto_pause());
+        assert!(!shared.is_auto_paused());
     }
 
     #[test]

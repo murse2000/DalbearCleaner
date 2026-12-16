@@ -5,6 +5,7 @@ use crate::cleaner::CleanReport;
 use crate::config::{
     CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, PERCENT_OPTIONS,
 };
+use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
 use crate::updater::{UpdateState, current_version};
 use crate::util::{MIB, format_freed_phrase, format_mb, format_percent, wide};
@@ -23,7 +24,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{
     SS_CENTER, SS_LEFT, SS_NOPREFIX, SS_RIGHT, STATIC_STYLES,
 };
-use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::Controls::{
+    BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
+    LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, ODS_SELECTED, WC_LISTVIEWW,
+};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
@@ -35,10 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, HMENU, IDC_ARROW, IsWindowVisible, LoadCursorW, MoveWindow,
     RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
     SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
-    WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
 const LOGICAL_WIDTH: i32 = 480;
 const LOGICAL_HEIGHT: i32 = 600;
@@ -61,6 +67,9 @@ pub const ID_NAV_HOME: usize = 100;
 pub const ID_NAV_SETTINGS: usize = 101;
 const ID_METER: usize = 102;
 pub const ID_BTN_CLEAN: usize = 103;
+pub const ID_NAV_HISTORY: usize = 104;
+const ID_HISTORY_LIST: usize = 105;
+pub const ID_BTN_HISTORY_CLEAR: usize = 106;
 
 pub const ID_CHK_PHYSICAL: usize = 200;
 pub const ID_CMB_PHYSICAL: usize = 201;
@@ -93,6 +102,7 @@ pub const ID_BTN_DEFAULTS: usize = 404;
 pub enum Page {
     #[default]
     Home,
+    History,
     Settings,
 }
 
@@ -147,7 +157,12 @@ pub struct Ui {
     pub page: Page,
 
     pub nav_home: HWND,
+    pub nav_history: HWND,
     pub nav_settings: HWND,
+
+    history_summary: HWND,
+    history_list: HWND,
+    btn_history_clear: HWND,
 
     meter: HWND,
     home_heading: HWND,
@@ -387,6 +402,60 @@ pub fn register_classes(hinst: HINSTANCE) {
     }
 }
 
+fn create_history_list(parent: HWND, hinst: HINSTANCE) -> HWND {
+    let style = WS_CHILD
+        | WS_VISIBLE
+        | WS_BORDER
+        | WS_TABSTOP
+        | WINDOW_STYLE(LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | LVS_SHOWSELALWAYS);
+    let list = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            WC_LISTVIEWW,
+            PCWSTR::null(),
+            style,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            Some(HMENU(ID_HISTORY_LIST as *mut c_void)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    unsafe {
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            Some(WPARAM(LVS_EX_FULLROWSELECT as usize)),
+            Some(LPARAM(LVS_EX_FULLROWSELECT as isize)),
+        );
+        for (index, (title, width)) in [("시각", 130), ("유형", 76), ("확보", 84), ("상세", 136)]
+            .iter()
+            .enumerate()
+        {
+            let mut title_w = wide(title);
+            let column = LVCOLUMNW {
+                mask: LVCF_FMT | LVCF_TEXT | LVCF_WIDTH,
+                fmt: LVCFMT_LEFT,
+                cx: *width,
+                pszText: PWSTR(title_w.as_mut_ptr()),
+                cchTextMax: title_w.len() as i32,
+                ..Default::default()
+            };
+            SendMessageW(
+                list,
+                LVM_INSERTCOLUMNW,
+                Some(WPARAM(index)),
+                Some(LPARAM(&column as *const LVCOLUMNW as isize)),
+            );
+        }
+    }
+    list
+}
+
 pub fn create(parent: HWND) -> Ui {
     let hinst = current_hinstance();
     let dpi = get_dpi(parent);
@@ -425,7 +494,12 @@ pub fn create(parent: HWND) -> Ui {
         page: Page::Home,
 
         nav_home: make_button(parent, "홈", ID_NAV_HOME, hinst, true),
+        nav_history: make_button(parent, "기록", ID_NAV_HISTORY, hinst, true),
         nav_settings: make_button(parent, "설정", ID_NAV_SETTINGS, hinst, true),
+
+        history_summary: make_label(parent, "정리 기록이 아직 없습니다", SS_CENTER, hinst),
+        history_list: create_history_list(parent, hinst),
+        btn_history_clear: make_button(parent, "기록 지우기", ID_BTN_HISTORY_CLEAR, hinst, false),
 
         meter,
         home_heading: make_label(parent, "메모리 사용량", SS_LEFT, hinst),
@@ -522,7 +596,11 @@ impl Ui {
     fn apply_fonts(&self) {
         unsafe {
             set_font(self.nav_home, self.fonts.nav);
+            set_font(self.nav_history, self.fonts.nav);
             set_font(self.nav_settings, self.fonts.nav);
+            set_font(self.history_summary, self.fonts.body);
+            set_font(self.history_list, self.fonts.body);
+            set_font(self.btn_history_clear, self.fonts.body);
             set_font(self.home_heading, self.fonts.title);
             set_font(self.admin_label, self.fonts.small);
             for label in self.metric_names.iter().chain(self.metric_values.iter()) {
@@ -650,6 +728,50 @@ impl Ui {
         );
     }
 
+    pub fn refresh_history(&self, history: &CleanHistory) {
+        set_text(self.history_summary, &history::summary_text(history));
+        if self.history_list.0.is_null() {
+            return;
+        }
+        unsafe {
+            SendMessageW(self.history_list, LVM_DELETEALLITEMS, None, None);
+            for (row, record) in history.records.iter().enumerate() {
+                let cells = history::row_cells(record);
+                let mut first = wide(&cells[0]);
+                let item = LVITEMW {
+                    mask: LVIF_TEXT,
+                    iItem: row as i32,
+                    iSubItem: 0,
+                    pszText: PWSTR(first.as_mut_ptr()),
+                    cchTextMax: first.len() as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.history_list,
+                    LVM_INSERTITEMW,
+                    None,
+                    Some(LPARAM(&item as *const LVITEMW as isize)),
+                );
+                for (sub, cell) in cells.iter().enumerate().skip(1) {
+                    let mut text = wide(cell);
+                    let sub_item = LVITEMW {
+                        iItem: row as i32,
+                        iSubItem: sub as i32,
+                        pszText: PWSTR(text.as_mut_ptr()),
+                        cchTextMax: text.len() as i32,
+                        ..Default::default()
+                    };
+                    SendMessageW(
+                        self.history_list,
+                        LVM_SETITEMTEXTW,
+                        Some(WPARAM(row)),
+                        Some(LPARAM(&sub_item as *const LVITEMW as isize)),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn set_last_report(&self, text: &str) {
         set_text(self.last_report, text);
     }
@@ -692,6 +814,8 @@ impl Ui {
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         let show_home = page == Page::Home;
+        let show_history = page == Page::History;
+        let show_settings = page == Page::Settings;
         let home = [
             self.meter,
             self.home_heading,
@@ -708,6 +832,11 @@ impl Ui {
             self.last_report,
             self.tray_hint,
             self.footer_hint,
+        ];
+        let history_controls = [
+            self.history_summary,
+            self.history_list,
+            self.btn_history_clear,
         ];
         let settings = [
             self.grp_auto,
@@ -750,11 +879,15 @@ impl Ui {
         for hwnd in home {
             show_control(hwnd, show_home);
         }
+        for hwnd in history_controls {
+            show_control(hwnd, show_history);
+        }
         for hwnd in settings {
-            show_control(hwnd, !show_home);
+            show_control(hwnd, show_settings);
         }
         unsafe {
             let _ = InvalidateRect(Some(self.nav_home), None, true);
+            let _ = InvalidateRect(Some(self.nav_history), None, true);
             let _ = InvalidateRect(Some(self.nav_settings), None, true);
         }
     }
@@ -771,7 +904,8 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     let combo_h = scale_logical(260, dpi);
 
     place_rect(ui.nav_home, 16, 12, 88, 32, dpi);
-    place_rect(ui.nav_settings, 110, 12, 88, 32, dpi);
+    place_rect(ui.nav_history, 110, 12, 88, 32, dpi);
+    place_rect(ui.nav_settings, 204, 12, 88, 32, dpi);
 
     // Home page.
     place_rect(ui.home_heading, 24, 64, 280, 24, dpi);
@@ -786,6 +920,11 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.last_report, 24, 446, 432, 22, dpi);
     place_rect(ui.tray_hint, 24, 488, 432, 20, dpi);
     place_rect(ui.footer_hint, 24, 514, 432, 18, dpi);
+
+    // History page.
+    place_rect(ui.history_summary, 24, 64, 432, 22, dpi);
+    place_rect(ui.history_list, 24, 96, 432, 420, dpi);
+    place_rect(ui.btn_history_clear, 24, 528, 128, 32, dpi);
 
     // Settings page: three group boxes.
     place_rect(ui.grp_auto, 16, 62, 448, 186, dpi);
@@ -893,10 +1032,10 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
     unsafe {
         let hdc = dis.hDC;
         let id = dis.CtlID as usize;
-        let selected = if id == ID_NAV_HOME {
-            ui.page == Page::Home
-        } else {
-            ui.page == Page::Settings
+        let selected = match id {
+            ID_NAV_HOME => ui.page == Page::Home,
+            ID_NAV_HISTORY => ui.page == Page::History,
+            _ => ui.page == Page::Settings,
         };
         let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
         let bg = if selected {
@@ -925,7 +1064,11 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
         let old_font = SelectObject(hdc, HGDIOBJ(ui.fonts.nav.0));
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, if selected { COLOR_ACCENT } else { COLOR_MUTED });
-        let title = if id == ID_NAV_HOME { "홈" } else { "설정" };
+        let title = match id {
+            ID_NAV_HOME => "홈",
+            ID_NAV_HISTORY => "기록",
+            _ => "설정",
+        };
         let mut text: Vec<u16> = title.encode_utf16().collect();
         let mut rc = dis.rcItem;
         DrawTextW(
