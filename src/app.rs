@@ -48,6 +48,7 @@ pub const WM_APP_CLEAN_START: u32 = WM_APP + 3;
 pub const WM_APP_CLEAN_DONE: u32 = WM_APP + 4;
 pub const WM_APP_UPDATE: u32 = WM_APP + 5;
 pub const WM_APP_UPDATE_EXIT: u32 = WM_APP + 6;
+pub const WM_APP_AUTOSTART_DONE: u32 = WM_APP + 7;
 
 const TIMER_INSTALLED_NOTIFY: usize = 1;
 const SHOW_WINDOW_MESSAGE: windows::core::PCWSTR = w!("DalbearCleaner.ShowWindow");
@@ -92,6 +93,11 @@ pub struct CleanRequest {
     pub manual: bool,
 }
 
+pub struct AutostartOutcome {
+    pub want: bool,
+    pub result: Result<(), String>,
+}
+
 pub struct Shared {
     pub config: Mutex<Config>,
     pub metrics: Mutex<Metrics>,
@@ -103,6 +109,8 @@ pub struct Shared {
     pub hwnd: AtomicIsize,
     pub update_check_requested: AtomicBool,
     pub update_busy: AtomicBool,
+    pub autostart_busy: AtomicBool,
+    autostart_outcome: Mutex<Option<AutostartOutcome>>,
     clean_request: Mutex<Option<CleanRequest>>,
     clean_cv: Condvar,
 }
@@ -120,6 +128,8 @@ impl Shared {
             hwnd: AtomicIsize::new(0),
             update_check_requested: AtomicBool::new(false),
             update_busy: AtomicBool::new(false),
+            autostart_busy: AtomicBool::new(false),
+            autostart_outcome: Mutex::new(None),
             clean_request: Mutex::new(None),
             clean_cv: Condvar::new(),
         }
@@ -181,6 +191,29 @@ impl Shared {
         self.update_busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
+    }
+
+    /// Claim the single background autostart (`schtasks`) slot.
+    pub fn begin_autostart_work(&self) -> bool {
+        self.autostart_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Store the worker outcome and notify the UI thread.
+    pub fn complete_autostart_work(&self, outcome: AutostartOutcome) {
+        *self
+            .autostart_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        post_to_ui(self, WM_APP_AUTOSTART_DONE, 0, 0);
+    }
+
+    pub fn take_autostart_outcome(&self) -> Option<AutostartOutcome> {
+        self.autostart_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
@@ -443,7 +476,48 @@ impl App {
     }
 
     pub fn set_autostart(&mut self, want: bool) {
-        match crate::autostart::set_enabled(want) {
+        if !self.shared.begin_autostart_work() {
+            // Another toggle is still running in the background.
+            let current = self
+                .shared
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .general
+                .run_at_startup;
+            ui::set_check(self.ui.chk_autostart, current);
+            return;
+        }
+        ui::set_check(self.ui.chk_autostart, want);
+        ui::enable_window(self.ui.chk_autostart, false);
+
+        let worker_shared = self.shared.clone();
+        let spawned = thread::Builder::new()
+            .name("dalbear-autostart".into())
+            .spawn(move || {
+                let result = crate::autostart::set_enabled(want);
+                worker_shared.complete_autostart_work(AutostartOutcome { want, result });
+            });
+        if spawned.is_err() {
+            log::error("자동 시작 스레드 시작 실패");
+            self.finish_autostart_outcome(AutostartOutcome {
+                want,
+                result: Err("자동 시작 스레드를 시작하지 못했습니다".into()),
+            });
+        }
+    }
+
+    fn on_autostart_done(&mut self) {
+        let Some(outcome) = self.shared.take_autostart_outcome() else {
+            return;
+        };
+        self.finish_autostart_outcome(outcome);
+    }
+
+    fn finish_autostart_outcome(&mut self, outcome: AutostartOutcome) {
+        self.shared.autostart_busy.store(false, Ordering::SeqCst);
+        ui::enable_window(self.ui.chk_autostart, true);
+        match outcome.result {
             Ok(()) => {
                 let mut candidate = self
                     .shared
@@ -451,7 +525,7 @@ impl App {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                candidate.general.run_at_startup = want;
+                candidate.general.run_at_startup = outcome.want;
                 let saved = config::save(&candidate);
                 if let Err(err) = commit_config(&self.shared, &candidate, saved) {
                     // The scheduled task itself changed, so keep this session in
@@ -461,13 +535,13 @@ impl App {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .general
-                        .run_at_startup = want;
+                        .run_at_startup = outcome.want;
                     self.notify_config_save_failure(&err);
                 }
-                ui::set_check(self.ui.chk_autostart, want);
+                ui::set_check(self.ui.chk_autostart, outcome.want);
                 log::info(&format!(
                     "Windows 시작 시 실행 {}",
-                    if want { "설정" } else { "해제" }
+                    if outcome.want { "설정" } else { "해제" }
                 ));
             }
             Err(err) => {
@@ -1338,6 +1412,10 @@ unsafe extern "system" fn main_wndproc(
                 app.exit_app();
                 LRESULT(0)
             }
+            WM_APP_AUTOSTART_DONE => {
+                app.on_autostart_done();
+                LRESULT(0)
+            }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
@@ -1549,6 +1627,26 @@ mod tests {
             notes: String::new(),
             html_url: String::new(),
         })
+    }
+
+    #[test]
+    fn autostart_background_work_is_single_flight_and_delivers_outcome_once() {
+        let shared = Shared::new(Config::default());
+        assert!(shared.begin_autostart_work());
+        assert!(!shared.begin_autostart_work());
+
+        shared.complete_autostart_work(AutostartOutcome {
+            want: true,
+            result: Ok(()),
+        });
+        let outcome = shared.take_autostart_outcome().expect("outcome queued");
+        assert!(outcome.want);
+        assert!(outcome.result.is_ok());
+        assert!(shared.take_autostart_outcome().is_none());
+        // The UI keeps the slot until it processes the outcome message.
+        assert!(shared.autostart_busy.load(Ordering::SeqCst));
+        shared.autostart_busy.store(false, Ordering::SeqCst);
+        assert!(shared.begin_autostart_work());
     }
 
     #[test]

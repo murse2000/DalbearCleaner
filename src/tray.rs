@@ -3,6 +3,7 @@
 use crate::app::App;
 use crate::memory::Metrics;
 use crate::util::{format_percent, wide};
+use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -12,8 +13,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, SetForegroundWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
+    SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -266,10 +267,16 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             .unwrap_or_else(|e| e.into_inner())
             .general
             .run_at_startup;
+        let autostart_busy = app.shared.autostart_busy.load(Ordering::SeqCst);
         let flags = if autostart_on {
             MF_STRING | MF_CHECKED
         } else {
             MF_STRING | MF_UNCHECKED
+        };
+        let flags = if autostart_busy {
+            flags | MF_GRAYED
+        } else {
+            flags
         };
         let _ = AppendMenuW(
             menu,
