@@ -26,17 +26,18 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_BUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{NIIF_ERROR, NIIF_INFO, NOTIFY_ICON_INFOTIP_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CBN_SELCHANGE, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    IDC_ARROW, IDYES, KillTimer, LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_YESNO, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_NCCREATE, WM_QUERYENDSESSION, WM_SIZE, WM_TIMER,
-    WNDCLASS_STYLES, WNDCLASSEXW,
+    IDC_ARROW, IDYES, IsDialogMessageW, KillTimer, LoadCursorW, LoadIconW, MB_ICONQUESTION,
+    MB_YESNO, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_NCCREATE,
+    WM_NEXTDLGCTL, WM_QUERYENDSESSION, WM_SIZE, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -236,6 +237,40 @@ pub fn acquire_instance_lock(wait_for_previous: bool) -> InstanceLock {
     }
 }
 
+/// Tracks which update version was already announced via balloon so repeated
+/// checks do not spam, while allowing a new balloon after an install failure.
+#[derive(Default)]
+pub struct UpdateNotice {
+    notified: Option<Version>,
+}
+
+impl UpdateNotice {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns true when `state` is an available update that has not been
+    /// announced yet, and records it as announced.
+    pub fn should_announce(&mut self, state: &UpdateState) -> bool {
+        match state {
+            UpdateState::Available(update) => {
+                if self.notified.as_ref() == Some(&update.version) {
+                    false
+                } else {
+                    self.notified = Some(update.version.clone());
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Forget the announced version so retrying the same version balloons again.
+    pub fn on_install_failure(&mut self) {
+        self.notified = None;
+    }
+}
+
 pub struct App {
     pub(crate) shared: Arc<Shared>,
     pub(crate) hwnd: HWND,
@@ -244,7 +279,7 @@ pub struct App {
     cleaning: bool,
     pending_exit: bool,
     pub(crate) update_state: UpdateState,
-    notified_update: Option<Version>,
+    update_notice: UpdateNotice,
     updated_from: Option<String>,
     autostart_arg: bool,
     show_request_msg: u32,
@@ -261,7 +296,7 @@ impl App {
             cleaning: false,
             pending_exit: false,
             update_state: UpdateState::Idle,
-            notified_update: None,
+            update_notice: UpdateNotice::new(),
             updated_from: args.updated_from,
             autostart_arg: args.autostart,
             show_request_msg: 0,
@@ -767,9 +802,8 @@ impl App {
         match kind {
             1 => {
                 if let UpdateState::Available(update) = &state
-                    && self.notified_update.as_ref() != Some(&update.version)
+                    && self.update_notice.should_announce(&state)
                 {
-                    self.notified_update = Some(update.version.clone());
                     let text = format!(
                         "새 버전 v{}을(를) 사용할 수 있습니다. 클릭하여 설치하세요.",
                         update.version
@@ -779,6 +813,7 @@ impl App {
             }
             2 => {
                 if let UpdateState::Failed { message } = &state {
+                    self.update_notice.on_install_failure();
                     let message = message.clone();
                     self.balloon("업데이트 실패", &message, NIIF_ERROR);
                 }
@@ -1215,6 +1250,21 @@ unsafe extern "system" fn main_wndproc(
                 }
                 LRESULT(1)
             }
+            WM_NEXTDLGCTL => {
+                // Dialog navigation (Tab/Shift+Tab) from IsDialogMessageW.
+                // lParam != 0: wParam is the target HWND; lParam == 0:
+                // wParam == 0 -> next tabstop, otherwise previous.
+                if lparam.0 != 0 {
+                    let target = HWND(wparam.0 as *mut c_void);
+                    if !target.0.is_null() {
+                        let _ = SetFocus(Some(target));
+                    }
+                } else {
+                    let forward = wparam.0 == 0;
+                    let _ = ui::focus_next_control(hwnd, forward);
+                }
+                LRESULT(0)
+            }
             WM_APP_TRAY => {
                 let raw = lparam.0 as usize;
                 let event = (raw & 0xFFFF) as u32;
@@ -1320,13 +1370,16 @@ pub fn run(config: Config, args: AppArgs) -> i32 {
             Some(app_ptr as *const c_void),
         )
     };
-    if let Err(err) = created {
-        log::error(&format!("메인 창 생성 실패: {err}"));
-        unsafe {
-            drop(Box::from_raw(app_ptr));
+    let hwnd = match created {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            log::error(&format!("메인 창 생성 실패: {err}"));
+            unsafe {
+                drop(Box::from_raw(app_ptr));
+            }
+            return 1;
         }
-        return 1;
-    }
+    };
 
     let mut msg = MSG::default();
     let code = loop {
@@ -1336,6 +1389,10 @@ pub fn run(config: Config, args: AppArgs) -> i32 {
         }
         if ret.0 == -1 {
             break 1;
+        }
+        // Tab/Shift+Tab and arrow-key navigation between child controls.
+        if unsafe { IsDialogMessageW(hwnd, &msg) }.as_bool() {
+            continue;
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -1438,6 +1495,35 @@ mod tests {
             acquire_named_mutex(&name, 1, Duration::from_millis(5)),
             InstanceLock::First(_)
         ));
+    }
+
+    fn available_update(version: &str) -> UpdateState {
+        UpdateState::Available(AvailableUpdate {
+            version: Version::parse(version).unwrap(),
+            tag: format!("v{version}"),
+            exe_url: "https://example.com/DalbearCleaner.exe".into(),
+            sha256_url: "https://example.com/DalbearCleaner.exe.sha256".into(),
+            exe_size: 10,
+            notes: String::new(),
+            html_url: String::new(),
+        })
+    }
+
+    #[test]
+    fn update_notice_announces_once_and_again_after_install_failure() {
+        let mut notice = UpdateNotice::new();
+        let state = available_update("0.2.0");
+        assert!(notice.should_announce(&state));
+        assert!(!notice.should_announce(&state));
+        notice.on_install_failure();
+        assert!(notice.should_announce(&state));
+        assert!(notice.should_announce(&available_update("0.3.0")));
+        assert!(!notice.should_announce(&UpdateState::UpToDate {
+            version: Version::parse("0.1.0").unwrap()
+        }));
+        assert!(!notice.should_announce(&UpdateState::Failed {
+            message: "boom".into()
+        }));
     }
 
     #[test]

@@ -25,15 +25,18 @@ use windows::Win32::System::SystemServices::{
 };
 use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_OWNERDRAW, BS_PUSHBUTTON,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
-    GWLP_USERDATA, GetClientRect, GetParent, GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW,
-    MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetParent, GetWindow,
+    GetWindowLongPtrW, HMENU, IDC_ARROW, IsWindowVisible, LoadCursorW, MoveWindow,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
+    WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1155,6 +1158,39 @@ pub fn combo_selected_value(combo: HWND, options: &[u32]) -> Option<u32> {
         None
     } else {
         Some(options[index as usize])
+    }
+}
+
+/// Move keyboard focus to the next/previous visible, enabled `WS_TABSTOP`
+/// child in z-order (the same order dialog navigation uses).
+pub fn focus_next_control(parent: HWND, forward: bool) -> bool {
+    unsafe {
+        let focused = GetFocus();
+        let mut controls: Vec<HWND> = Vec::new();
+        let mut child = GetWindow(parent, GW_CHILD);
+        while let Ok(hwnd) = child {
+            if !hwnd.0.is_null()
+                && IsWindowVisible(hwnd).as_bool()
+                && IsWindowEnabled(hwnd).as_bool()
+            {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                if style & WS_TABSTOP.0 != 0 {
+                    controls.push(hwnd);
+                }
+            }
+            child = GetWindow(hwnd, GW_HWNDNEXT);
+        }
+        if controls.is_empty() {
+            return false;
+        }
+        let index = controls.iter().position(|&h| h == focused);
+        let target = match (index, forward) {
+            (None, true) => controls[0],
+            (None, false) => controls[controls.len() - 1],
+            (Some(i), true) => controls[(i + 1) % controls.len()],
+            (Some(i), false) => controls[(i + controls.len() - 1) % controls.len()],
+        };
+        SetFocus(Some(target)).is_ok()
     }
 }
 
