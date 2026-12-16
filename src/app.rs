@@ -184,6 +184,21 @@ impl Shared {
     }
 }
 
+/// Atomically adopt `candidate` only when it was persisted successfully.
+pub fn commit_config(
+    shared: &Shared,
+    candidate: &Config,
+    saved: Result<(), String>,
+) -> Result<(), String> {
+    match saved {
+        Ok(()) => {
+            *shared.config.lock().unwrap_or_else(|e| e.into_inner()) = candidate.clone();
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub struct SingleInstance(HANDLE);
 
 impl Drop for SingleInstance {
@@ -430,12 +445,24 @@ impl App {
     pub fn set_autostart(&mut self, want: bool) {
         match crate::autostart::set_enabled(want) {
             Ok(()) => {
-                {
-                    let mut cfg = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
-                    cfg.general.run_at_startup = want;
-                    if let Err(err) = config::save(&cfg) {
-                        log::warn(&format!("설정 저장 실패: {err}"));
-                    }
+                let mut candidate = self
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                candidate.general.run_at_startup = want;
+                let saved = config::save(&candidate);
+                if let Err(err) = commit_config(&self.shared, &candidate, saved) {
+                    // The scheduled task itself changed, so keep this session in
+                    // sync with it while telling the user persistence failed.
+                    self.shared
+                        .config
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .general
+                        .run_at_startup = want;
+                    self.notify_config_save_failure(&err);
                 }
                 ui::set_check(self.ui.chk_autostart, want);
                 log::info(&format!(
@@ -516,16 +543,25 @@ impl App {
     }
 
     fn update_config(&mut self, change: impl FnOnce(&mut Config)) {
-        let cfg = {
-            let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
-            change(&mut guard);
-            guard.clone()
-        };
-        if let Err(err) = config::save(&cfg) {
-            log::warn(&format!("설정 저장 실패: {err}"));
+        let previous = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut candidate = previous.clone();
+        change(&mut candidate);
+        let saved = config::save(&candidate);
+        if let Err(err) = commit_config(&self.shared, &candidate, saved) {
+            // The control was already toggled by the user; put it back.
+            self.notify_config_save_failure(&err);
+            self.ui.apply_config(&previous);
+            self.ui.apply_enabled(&previous, self.cleaning);
+            self.ui.set_tray_hint(previous.general.clean_on_tray_click);
+            return;
         }
-        self.ui.apply_enabled(&cfg, self.cleaning);
-        self.ui.set_tray_hint(cfg.general.clean_on_tray_click);
+        self.ui.apply_enabled(&candidate, self.cleaning);
+        self.ui.set_tray_hint(candidate.general.clean_on_tray_click);
     }
 
     fn restore_defaults(&mut self) {
@@ -533,18 +569,24 @@ impl App {
         if !confirm(self.hwnd, text, "기본값으로") {
             return;
         }
-        let cfg = {
-            let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
-            let run_at_startup = guard.general.run_at_startup;
-            *guard = restored_defaults(run_at_startup);
-            guard.clone()
+        let candidate = {
+            let guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            restored_defaults(guard.general.run_at_startup)
         };
-        if let Err(err) = config::save(&cfg) {
-            log::warn(&format!("설정 저장 실패: {err}"));
+        let saved = config::save(&candidate);
+        if let Err(err) = commit_config(&self.shared, &candidate, saved) {
+            self.notify_config_save_failure(&err);
+            return;
         }
-        self.ui.apply_config(&cfg);
-        self.ui.apply_enabled(&cfg, self.cleaning);
-        self.ui.set_tray_hint(cfg.general.clean_on_tray_click);
+        self.ui.apply_config(&candidate);
+        self.ui.apply_enabled(&candidate, self.cleaning);
+        self.ui.set_tray_hint(candidate.general.clean_on_tray_click);
+    }
+
+    fn notify_config_save_failure(&mut self, err: &str) {
+        log::error(&format!("설정 저장 실패: {err}"));
+        let text = format!("설정을 저장하지 못했습니다.\n{err}");
+        self.balloon("설정 저장 실패", &text, NIIF_ERROR);
     }
 
     fn on_command(&mut self, wparam: WPARAM, _lparam: LPARAM) {
@@ -1507,6 +1549,24 @@ mod tests {
             notes: String::new(),
             html_url: String::new(),
         })
+    }
+
+    #[test]
+    fn config_commit_keeps_previous_values_when_save_fails() {
+        let shared = Shared::new(Config::default());
+        let previous = Config::default();
+        let mut candidate = previous.clone();
+        candidate.auto_clean.interval_enabled = true;
+        candidate.auto_clean.interval_minutes = 60;
+        candidate.general.clean_on_tray_click = false;
+
+        let result = commit_config(&shared, &candidate, Err("디스크 가득 참".into()));
+        assert_eq!(result, Err("디스크 가득 참".into()));
+        assert_eq!(*shared.config.lock().unwrap(), previous);
+
+        let result = commit_config(&shared, &candidate, Ok(()));
+        assert_eq!(result, Ok(()));
+        assert_eq!(*shared.config.lock().unwrap(), candidate);
     }
 
     #[test]
