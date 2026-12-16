@@ -1,0 +1,282 @@
+//! Clean history records, persistence and display formatting.
+
+use crate::cleaner::{CleanKind, CleanReport};
+use crate::util::format_freed;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const MAX_RECORDS: usize = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    Full,
+    CachePurge,
+}
+
+impl From<CleanKind> for RecordKind {
+    fn from(kind: CleanKind) -> Self {
+        match kind {
+            CleanKind::Full => Self::Full,
+            CleanKind::CachePurge => Self::CachePurge,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CleanRecord {
+    pub time: String,
+    pub manual: bool,
+    pub kind: RecordKind,
+    pub freed_bytes: u64,
+    pub duration_ms: u64,
+    pub succeeded: Vec<String>,
+    pub failed: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanHistory {
+    pub records: Vec<CleanRecord>,
+}
+
+impl CleanHistory {
+    pub fn push(&mut self, record: CleanRecord) {
+        self.records.insert(0, record);
+        self.records.truncate(MAX_RECORDS);
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    pub fn totals(&self) -> (usize, u64) {
+        let total = self.records.iter().map(|r| r.freed_bytes).sum();
+        (self.records.len(), total)
+    }
+}
+
+pub fn record_from_report(report: &CleanReport, manual: bool, time: String) -> CleanRecord {
+    CleanRecord {
+        time,
+        manual,
+        kind: RecordKind::from(report.kind),
+        freed_bytes: report.freed_bytes,
+        duration_ms: report.duration_ms,
+        succeeded: report.succeeded.iter().map(|s| (*s).to_string()).collect(),
+        failed: report.failed.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+pub fn row_cells(record: &CleanRecord) -> [String; 4] {
+    let kind = match (record.manual, record.kind) {
+        (true, _) => "수동",
+        (false, RecordKind::CachePurge) => "자동 캐시",
+        (false, RecordKind::Full) => "자동",
+    };
+    let details = if record.failed.is_empty() {
+        format!("성공 {}개", record.succeeded.len())
+    } else {
+        format!("실패: {}", record.failed.join(", "))
+    };
+    [
+        record.time.clone(),
+        kind.to_string(),
+        format_freed(record.freed_bytes),
+        details,
+    ]
+}
+
+pub fn summary_text(history: &CleanHistory) -> String {
+    if history.records.is_empty() {
+        return "정리 기록이 아직 없습니다".to_string();
+    }
+    let (count, total) = history.totals();
+    format!("총 {count}회 정리 · 누적 {} 확보", format_freed(total))
+}
+
+pub fn history_path() -> PathBuf {
+    crate::config::data_dir().join("history.json")
+}
+
+pub fn load() -> CleanHistory {
+    load_from(&history_path())
+}
+
+pub fn load_from(path: &Path) -> CleanHistory {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<CleanHistory>(&text) {
+            Ok(mut history) => {
+                history.records.truncate(MAX_RECORDS);
+                history
+            }
+            Err(_) => CleanHistory::default(),
+        },
+        Err(_) => CleanHistory::default(),
+    }
+}
+
+pub fn save(history: &CleanHistory) -> Result<(), String> {
+    save_to(&history_path(), history)
+}
+
+pub fn save_to(path: &Path, history: &CleanHistory) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("정리 기록 폴더 생성 실패: {e}"))?;
+    }
+    let json =
+        serde_json::to_string_pretty(history).map_err(|e| format!("정리 기록 직렬화 실패: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("정리 기록 파일 쓰기 실패: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("정리 기록 파일 교체 실패: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::MIB;
+
+    fn record(time: &str, manual: bool, kind: RecordKind, freed_bytes: u64) -> CleanRecord {
+        CleanRecord {
+            time: time.to_string(),
+            manual,
+            kind,
+            freed_bytes,
+            duration_ms: 12,
+            succeeded: vec!["워킹 셋".to_string()],
+            failed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn record_from_report_maps_fields() {
+        let report = CleanReport {
+            kind: CleanKind::Full,
+            freed_bytes: 128 * MIB,
+            duration_ms: 42,
+            succeeded: vec!["워킹 셋"],
+            failed: vec!["파일 캐시"],
+        };
+        let rec = record_from_report(&report, true, "2026-12-17 14:03".into());
+        assert_eq!(rec.time, "2026-12-17 14:03");
+        assert!(rec.manual);
+        assert_eq!(rec.kind, RecordKind::Full);
+        assert_eq!(rec.freed_bytes, 128 * MIB);
+        assert_eq!(rec.duration_ms, 42);
+        assert_eq!(rec.succeeded, vec!["워킹 셋".to_string()]);
+        assert_eq!(rec.failed, vec!["파일 캐시".to_string()]);
+
+        let cache = CleanReport {
+            kind: CleanKind::CachePurge,
+            freed_bytes: 1,
+            duration_ms: 2,
+            succeeded: vec![],
+            failed: vec![],
+        };
+        assert_eq!(
+            record_from_report(&cache, false, "t".into()).kind,
+            RecordKind::CachePurge
+        );
+    }
+
+    #[test]
+    fn row_cells_formats_kind_freed_and_failures() {
+        let mut manual = record("2026-12-17 14:03", true, RecordKind::Full, 128 * MIB);
+        manual.failed = vec!["파일 캐시".to_string()];
+        assert_eq!(
+            row_cells(&manual),
+            [
+                "2026-12-17 14:03".to_string(),
+                "수동".to_string(),
+                "128 MB".to_string(),
+                "실패: 파일 캐시".to_string()
+            ]
+        );
+
+        let cache = record(
+            "2026-12-17 14:04",
+            false,
+            RecordKind::CachePurge,
+            512 * 1024,
+        );
+        assert_eq!(
+            row_cells(&cache),
+            [
+                "2026-12-17 14:04".to_string(),
+                "자동 캐시".to_string(),
+                "512 KB".to_string(),
+                "성공 1개".to_string()
+            ]
+        );
+
+        let mut auto_full = record("2026-12-17 14:05", false, RecordKind::Full, 0);
+        auto_full.succeeded = vec!["워킹 셋".into(), "파일 캐시".into()];
+        assert_eq!(
+            row_cells(&auto_full),
+            [
+                "2026-12-17 14:05".to_string(),
+                "자동".to_string(),
+                "0 MB".to_string(),
+                "성공 2개".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn push_prepends_and_truncates_to_max() {
+        let mut history = CleanHistory::default();
+        for i in 0..(MAX_RECORDS + 5) {
+            history.push(record(&format!("t{i}"), false, RecordKind::Full, i as u64));
+        }
+        assert_eq!(history.records.len(), MAX_RECORDS);
+        assert_eq!(history.records[0].time, format!("t{}", MAX_RECORDS + 4));
+        assert_eq!(history.records[MAX_RECORDS - 1].time, "t5".to_string());
+    }
+
+    #[test]
+    fn totals_and_summary() {
+        let mut history = CleanHistory::default();
+        assert_eq!(summary_text(&history), "정리 기록이 아직 없습니다");
+        assert_eq!(history.totals(), (0, 0));
+
+        history.push(record("a", true, RecordKind::Full, 128 * MIB));
+        history.push(record("b", false, RecordKind::Full, 512 * MIB));
+        assert_eq!(history.totals(), (2, 640 * MIB));
+        assert_eq!(summary_text(&history), "총 2회 정리 · 누적 640 MB 확보");
+    }
+
+    #[test]
+    fn clear_removes_records() {
+        let mut history = CleanHistory::default();
+        history.push(record("a", true, RecordKind::Full, 10));
+        history.clear();
+        assert!(history.records.is_empty());
+        assert_eq!(history.totals(), (0, 0));
+        assert_eq!(summary_text(&history), "정리 기록이 아직 없습니다");
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_handles_missing_and_corrupt() {
+        let dir = std::env::temp_dir().join(format!("dalbear-history-{}", std::process::id()));
+        let path = dir.join("history.json");
+
+        let mut history = CleanHistory::default();
+        history.push(record(
+            "2026-12-17 10:00",
+            true,
+            RecordKind::Full,
+            128 * MIB,
+        ));
+        save_to(&path, &history).unwrap();
+        assert_eq!(load_from(&path), history);
+
+        assert_eq!(
+            load_from(&dir.join("missing.json")),
+            CleanHistory::default()
+        );
+        std::fs::write(&path, "{ broken").unwrap();
+        assert_eq!(load_from(&path), CleanHistory::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

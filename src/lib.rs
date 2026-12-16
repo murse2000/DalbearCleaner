@@ -2,6 +2,7 @@ pub mod app;
 pub mod autostart;
 pub mod cleaner;
 pub mod config;
+pub mod history;
 pub mod log;
 pub mod memory;
 pub mod scheduler;

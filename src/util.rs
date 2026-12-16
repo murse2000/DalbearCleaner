@@ -66,6 +66,15 @@ pub fn local_time_hms() -> String {
     format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
 }
 
+/// Current local time as "YYYY-MM-DD HH:MM".
+pub fn local_datetime() -> String {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+    )
+}
+
 /// Seconds since the Unix epoch, or 0 if the clock is before the epoch.
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -109,6 +118,22 @@ mod tests {
         assert_eq!(format_freed(128 * MIB), "128 MB");
         assert_eq!(format_freed(1258291 * 1024), "1.2 GB");
         assert_eq!(format_freed_phrase(1258291 * 1024), "1.2 GB 확보");
+    }
+
+    #[test]
+    fn local_datetime_has_expected_shape() {
+        let dt = local_datetime();
+        let bytes = dt.as_bytes();
+        assert_eq!(bytes.len(), 16, "{dt}");
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[7], b'-');
+        assert_eq!(bytes[10], b' ');
+        assert_eq!(bytes[13], b':');
+        for (i, b) in bytes.iter().enumerate() {
+            if !matches!(i, 4 | 7 | 10 | 13) {
+                assert!(b.is_ascii_digit(), "unexpected byte at {i}: {dt}");
+            }
+        }
     }
 
     #[test]
