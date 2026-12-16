@@ -50,6 +50,7 @@ pub const WM_APP_CLEAN_DONE: u32 = WM_APP + 4;
 pub const WM_APP_UPDATE: u32 = WM_APP + 5;
 pub const WM_APP_UPDATE_EXIT: u32 = WM_APP + 6;
 pub const WM_APP_AUTOSTART_DONE: u32 = WM_APP + 7;
+pub const WM_APP_HISTORY_CLEARED: u32 = WM_APP + 8;
 
 const TIMER_INSTALLED_NOTIFY: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
@@ -128,6 +129,9 @@ pub struct Shared {
     pub update_busy: AtomicBool,
     pub autostart_busy: AtomicBool,
     pub auto_clean_paused: AtomicBool,
+    history_clear_requested: AtomicBool,
+    history_clear_busy: AtomicBool,
+    history_clear_result: Mutex<Option<Result<CleanHistory, String>>>,
     autostart_outcome: Mutex<Option<AutostartOutcome>>,
     clean_request: Mutex<Option<CleanRequest>>,
     clean_cv: Condvar,
@@ -148,6 +152,9 @@ impl Shared {
             update_busy: AtomicBool::new(false),
             autostart_busy: AtomicBool::new(false),
             auto_clean_paused: AtomicBool::new(false),
+            history_clear_requested: AtomicBool::new(false),
+            history_clear_busy: AtomicBool::new(false),
+            history_clear_result: Mutex::new(None),
             autostart_outcome: Mutex::new(None),
             clean_request: Mutex::new(None),
             clean_cv: Condvar::new(),
@@ -254,6 +261,49 @@ impl Shared {
 
     pub fn is_auto_paused(&self) -> bool {
         self.auto_clean_paused.load(Ordering::SeqCst)
+    }
+
+    /// Queue a history clear for the engine thread (single history writer).
+    pub fn begin_history_clear(&self) -> bool {
+        if self.history_clear_busy.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.history_clear_requested.store(true, Ordering::SeqCst);
+        self.wake();
+        true
+    }
+
+    pub fn take_history_clear_request(&self) -> bool {
+        self.history_clear_requested.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn finish_history_clear(&self) -> Option<Result<CleanHistory, String>> {
+        self.history_clear_busy.store(false, Ordering::SeqCst);
+        self.history_clear_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+/// Clear history and persist the empty snapshot; roll back if persistence fails.
+/// Must run on the engine thread (the only writer of history + history.json).
+pub fn clear_history_with(
+    shared: &Shared,
+    persist: impl FnOnce(&CleanHistory) -> Result<(), String>,
+) -> Result<CleanHistory, String> {
+    let (previous, snapshot) = {
+        let mut guard = shared.history.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = guard.clone();
+        guard.clear();
+        (previous, guard.clone())
+    };
+    match persist(&snapshot) {
+        Ok(()) => Ok(snapshot),
+        Err(err) => {
+            *shared.history.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+            Err(err)
+        }
     }
 }
 
@@ -800,28 +850,40 @@ impl App {
         {
             return;
         }
-        let (previous, snapshot) = {
-            let mut guard = self
-                .shared
-                .history
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let previous = guard.clone();
-            guard.clear();
-            (previous, guard.clone())
-        };
-        if let Err(err) = history::save(&snapshot) {
-            log::error(&format!("정리 기록 저장 실패: {err}"));
-            *self
-                .shared
-                .history
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = previous.clone();
-            let text = format!("정리 기록을 저장하지 못했습니다.\n{err}");
-            self.balloon("기록 저장 실패", &text, NIIF_ERROR);
+        if !self.shared.begin_history_clear() {
             return;
         }
-        self.ui.refresh_history(&snapshot);
+        self.ui.set_history_clear_enabled(false);
+    }
+
+    fn on_history_cleared(&mut self) {
+        self.ui.set_history_clear_enabled(true);
+        match self.shared.finish_history_clear() {
+            Some(Ok(snapshot)) => {
+                self.ui.refresh_history(&snapshot);
+            }
+            Some(Err(err)) => {
+                log::error(&format!("정리 기록 저장 실패: {err}"));
+                let snapshot = self
+                    .shared
+                    .history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                self.ui.refresh_history(&snapshot);
+                let text = format!("정리 기록을 저장하지 못했습니다.\n{err}");
+                self.balloon("기록 저장 실패", &text, NIIF_ERROR);
+            }
+            None => {
+                let snapshot = self
+                    .shared
+                    .history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                self.ui.refresh_history(&snapshot);
+            }
+        }
     }
 
     fn on_command(&mut self, wparam: WPARAM, _lparam: LPARAM) {
@@ -1266,6 +1328,18 @@ fn engine_loop(shared: Arc<Shared>) {
             spawn_update_check(shared.clone(), true);
         }
 
+        if shared.take_history_clear_request() {
+            let result = clear_history_with(&shared, history::save);
+            if let Err(err) = &result {
+                log::error(&format!("정리 기록 저장 실패: {err}"));
+            }
+            *shared
+                .history_clear_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(result);
+            post_to_ui(&shared, WM_APP_HISTORY_CLEARED, 0, 0);
+        }
+
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + Duration::from_secs(1);
             let metrics = sampler.sample();
@@ -1673,6 +1747,10 @@ unsafe extern "system" fn main_wndproc(
                 app.on_autostart_done();
                 LRESULT(0)
             }
+            WM_APP_HISTORY_CLEARED => {
+                app.on_history_cleared();
+                LRESULT(0)
+            }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
@@ -1884,6 +1962,47 @@ mod tests {
             notes: String::new(),
             html_url: String::new(),
         })
+    }
+
+    #[test]
+    fn history_clear_request_is_single_flight_and_result_is_taken_once() {
+        let shared = Shared::new(Config::default());
+        assert!(shared.begin_history_clear());
+        assert!(!shared.begin_history_clear());
+        assert!(shared.take_history_clear_request());
+        assert!(!shared.take_history_clear_request());
+        *shared.history_clear_result.lock().unwrap() = Some(Ok(CleanHistory::default()));
+        let result = shared.finish_history_clear().expect("result");
+        assert!(result.is_ok());
+        assert!(shared.finish_history_clear().is_none());
+        assert!(shared.begin_history_clear());
+    }
+
+    #[test]
+    fn clear_history_with_rolls_back_on_save_failure() {
+        let shared = Shared::new(Config::default());
+        shared.record_clean(CleanRecord {
+            time: "2026-12-17 10:00".into(),
+            manual: true,
+            kind: history::RecordKind::Full,
+            freed_bytes: 128,
+            duration_ms: 1,
+            succeeded: vec!["워킹 셋".into()],
+            failed: vec![],
+        });
+        assert_eq!(
+            clear_history_with(&shared, |_| Err("디스크 가득 참".into())),
+            Err("디스크 가득 참".into())
+        );
+        assert_eq!(shared.history.lock().unwrap().records.len(), 1);
+
+        let snapshot = clear_history_with(&shared, |saved| {
+            assert!(saved.records.is_empty());
+            Ok(())
+        })
+        .expect("cleared");
+        assert!(snapshot.records.is_empty());
+        assert!(shared.history.lock().unwrap().records.is_empty());
     }
 
     #[test]

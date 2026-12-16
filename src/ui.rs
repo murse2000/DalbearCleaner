@@ -27,8 +27,8 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT,
     LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, ODS_SELECTED, WC_LISTVIEWW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVS_EX_FULLROWSELECT,
+    LVS_NOSORTHEADER, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, ODS_SELECTED, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -295,6 +295,11 @@ pub fn tray_hint_text(clean_on_tray_click: bool) -> &'static str {
     }
 }
 
+/// ListView column widths (logical: 120/70/80/130 = 400) scaled for DPI.
+pub fn history_column_widths(dpi: u32) -> [i32; 4] {
+    [120, 70, 80, 130].map(|w| scale_logical(w, dpi))
+}
+
 pub fn main_window_style() -> WINDOW_STYLE {
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0)
 }
@@ -415,7 +420,7 @@ pub fn register_classes(hinst: HINSTANCE) {
     }
 }
 
-fn create_history_list(parent: HWND, hinst: HINSTANCE) -> HWND {
+fn create_history_list(parent: HWND, hinst: HINSTANCE, dpi: u32) -> HWND {
     let style = WS_CHILD
         | WS_VISIBLE
         | WS_BORDER
@@ -445,15 +450,14 @@ fn create_history_list(parent: HWND, hinst: HINSTANCE) -> HWND {
             Some(WPARAM(LVS_EX_FULLROWSELECT as usize)),
             Some(LPARAM(LVS_EX_FULLROWSELECT as isize)),
         );
-        for (index, (title, width)) in [("시각", 130), ("유형", 76), ("확보", 84), ("상세", 136)]
-            .iter()
-            .enumerate()
-        {
+        let titles = ["시각", "유형", "확보", "상세"];
+        let widths = history_column_widths(dpi);
+        for (index, title) in titles.iter().enumerate() {
             let mut title_w = wide(title);
             let column = LVCOLUMNW {
                 mask: LVCF_FMT | LVCF_TEXT | LVCF_WIDTH,
                 fmt: LVCFMT_LEFT,
-                cx: *width,
+                cx: widths[index],
                 pszText: PWSTR(title_w.as_mut_ptr()),
                 cchTextMax: title_w.len() as i32,
                 ..Default::default()
@@ -511,7 +515,7 @@ pub fn create(parent: HWND) -> Ui {
         nav_settings: make_button(parent, "설정", ID_NAV_SETTINGS, hinst, true),
 
         history_summary: make_label(parent, "정리 기록이 아직 없습니다", SS_CENTER, hinst),
-        history_list: create_history_list(parent, hinst),
+        history_list: create_history_list(parent, hinst, dpi),
         btn_history_clear: make_button(parent, "기록 지우기", ID_BTN_HISTORY_CLEAR, hinst, false),
 
         meter,
@@ -795,6 +799,10 @@ impl Ui {
         set_text(self.tray_hint, tray_hint_text(clean_on_tray_click));
     }
 
+    pub fn set_history_clear_enabled(&self, enabled: bool) {
+        enable_window(self.btn_history_clear, enabled);
+    }
+
     pub fn set_auto_paused(&self, paused: bool) {
         set_text(
             self.pause_label,
@@ -953,6 +961,18 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.history_summary, 24, 64, 432, 22, dpi);
     place_rect(ui.history_list, 24, 96, 432, 420, dpi);
     place_rect(ui.btn_history_clear, 24, 528, 128, 32, dpi);
+    if !ui.history_list.0.is_null() {
+        for (index, width) in history_column_widths(dpi).into_iter().enumerate() {
+            unsafe {
+                SendMessageW(
+                    ui.history_list,
+                    LVM_SETCOLUMNWIDTH,
+                    Some(WPARAM(index)),
+                    Some(LPARAM(width as isize)),
+                );
+            }
+        }
+    }
 
     // Settings page: three group boxes.
     place_rect(ui.grp_auto, 16, 62, 448, 186, dpi);
@@ -1409,6 +1429,16 @@ mod tests {
             ws_total: 4 * 1024 * MIB,
             cached_bytes: 8 * 1024 * MIB,
         }
+    }
+
+    #[test]
+    fn history_column_widths_scale_with_dpi_and_fit_client() {
+        let w96 = history_column_widths(96);
+        assert_eq!(w96, [120, 70, 80, 130]);
+        let w120 = history_column_widths(120);
+        assert_eq!(w120, [150, 88, 100, 163]);
+        assert!(w96.iter().sum::<i32>() <= 432 - 20);
+        assert!(w120.iter().sum::<i32>() <= scale_logical(432, 120) - 25);
     }
 
     #[test]

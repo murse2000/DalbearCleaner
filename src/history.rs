@@ -3,9 +3,12 @@
 use crate::cleaner::{CleanKind, CleanReport};
 use crate::util::format_freed;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const MAX_RECORDS: usize = 50;
+/// Defense-in-depth cap for files written/modified outside the app.
+pub const MAX_HISTORY_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,7 +54,10 @@ impl CleanHistory {
     }
 
     pub fn totals(&self) -> (usize, u64) {
-        let total = self.records.iter().map(|r| r.freed_bytes).sum();
+        let total = self
+            .records
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.freed_bytes));
         (self.records.len(), total)
     }
 }
@@ -100,20 +106,41 @@ pub fn history_path() -> PathBuf {
 }
 
 pub fn load() -> CleanHistory {
-    load_from(&history_path())
+    let path = history_path();
+    match read_history(&path) {
+        Ok(history) => history,
+        Err(err) => {
+            if path.exists() {
+                crate::log::warn(&format!("정리 기록을 불러오지 못했습니다: {err}"));
+            }
+            CleanHistory::default()
+        }
+    }
+}
+
+fn read_history(path: &Path) -> Result<CleanHistory, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("정리 기록 읽기 실패: {e}"))?;
+    let mut limited = file.take(MAX_HISTORY_FILE_BYTES + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("정리 기록 읽기 실패: {e}"))?;
+    if bytes.len() as u64 > MAX_HISTORY_FILE_BYTES {
+        return Err(format!(
+            "정리 기록 파일이 너무 큽니다 ({} bytes)",
+            bytes.len()
+        ));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| "정리 기록 파일이 UTF-8이 아닙니다".to_string())?;
+    let mut history: CleanHistory =
+        serde_json::from_str(&text).map_err(|e| format!("정리 기록 파싱 실패: {e}"))?;
+    history.records.truncate(MAX_RECORDS);
+    Ok(history)
 }
 
 pub fn load_from(path: &Path) -> CleanHistory {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<CleanHistory>(&text) {
-            Ok(mut history) => {
-                history.records.truncate(MAX_RECORDS);
-                history
-            }
-            Err(_) => CleanHistory::default(),
-        },
-        Err(_) => CleanHistory::default(),
-    }
+    read_history(path).unwrap_or_default()
 }
 
 pub fn save(history: &CleanHistory) -> Result<(), String> {
@@ -254,6 +281,39 @@ mod tests {
         assert!(history.records.is_empty());
         assert_eq!(history.totals(), (0, 0));
         assert_eq!(summary_text(&history), "정리 기록이 아직 없습니다");
+    }
+
+    #[test]
+    fn totals_saturates_on_overflow() {
+        let mut history = CleanHistory::default();
+        history.push(record("a", true, RecordKind::Full, u64::MAX));
+        history.push(record("b", false, RecordKind::Full, 10));
+        assert_eq!(history.totals(), (2, u64::MAX));
+    }
+
+    #[test]
+    fn load_from_rejects_oversized_file_and_truncates_extra_records() {
+        let dir =
+            std::env::temp_dir().join(format!("dalbear-history-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+
+        let mut history = CleanHistory::default();
+        history.push(record("kept", true, RecordKind::Full, 1));
+        let mut oversized = serde_json::to_string(&history).unwrap();
+        oversized.push_str(&" ".repeat(MAX_HISTORY_FILE_BYTES as usize + 1));
+        std::fs::write(&path, oversized).unwrap();
+        assert_eq!(load_from(&path), CleanHistory::default());
+
+        let mut many = CleanHistory {
+            records: vec![record("x", false, RecordKind::Full, 5); MAX_RECORDS + 3],
+        };
+        std::fs::write(&path, serde_json::to_string(&many).unwrap()).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.records.len(), MAX_RECORDS);
+        many.records.truncate(MAX_RECORDS);
+        assert_eq!(loaded, many);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
