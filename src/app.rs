@@ -28,7 +28,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_BUTTON};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-use windows::Win32::UI::Shell::{NIIF_ERROR, NIIF_INFO, NOTIFY_ICON_INFOTIP_FLAGS};
+use windows::Win32::UI::Shell::{NIIF_ERROR, NIIF_INFO, NOTIFY_ICON_INFOTIP_FLAGS, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CBN_SELCHANGE, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
@@ -551,6 +551,35 @@ impl App {
         spawn_install_update(self.shared.clone(), update);
     }
 
+    pub fn open_data_folder(&mut self) {
+        let dir = config::data_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            log::error(&format!("데이터 폴더 생성 실패: {err}"));
+            let text = format!("데이터 폴더를 만들지 못했습니다.\n{err}");
+            self.balloon("데이터 폴더 열기 실패", &text, NIIF_ERROR);
+            return;
+        }
+        let dir_w = wide(&dir.to_string_lossy());
+        let result = unsafe {
+            ShellExecuteW(
+                Some(self.hwnd),
+                w!("open"),
+                PCWSTR(dir_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result.0 as usize) <= 32 {
+            log::error("데이터 폴더 열기 실패");
+            self.balloon(
+                "데이터 폴더 열기 실패",
+                "탐색기로 데이터 폴더를 열지 못했습니다.",
+                NIIF_ERROR,
+            );
+        }
+    }
+
     pub fn toggle_auto_pause(&mut self) {
         let paused = self.shared.toggle_auto_pause();
         self.ui.set_auto_paused(paused);
@@ -1045,10 +1074,7 @@ impl App {
             let label = ui::format_last_report(is_manual, &time, &report);
             self.ui.set_last_report(&label);
             if is_manual {
-                let text = format!(
-                    "메모리 정리 완료 · {}",
-                    format_freed_phrase(report.freed_bytes)
-                );
+                let text = ui::manual_clean_balloon_text(&report);
                 self.balloon("DalbearCleaner", &text, NIIF_INFO);
             }
         }

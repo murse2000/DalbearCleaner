@@ -276,8 +276,15 @@ pub fn format_last_report(manual: bool, time: &str, report: &CleanReport) -> Str
 }
 
 /// Completion balloon text for a manual clean, including failed targets.
-pub fn manual_clean_balloon_text(_report: &CleanReport) -> String {
-    todo!()
+pub fn manual_clean_balloon_text(report: &CleanReport) -> String {
+    let mut text = format!(
+        "메모리 정리 완료 · {}",
+        format_freed_phrase(report.freed_bytes)
+    );
+    if report.any_failed() {
+        text.push_str(&format!("\n일부 항목 실패: {}", report.failed.join(", ")));
+    }
+    text
 }
 
 pub fn tray_hint_text(clean_on_tray_click: bool) -> &'static str {

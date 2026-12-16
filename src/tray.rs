@@ -55,6 +55,7 @@ pub enum TrayCommand {
     ToggleAutostart = 5,
     Exit = 6,
     ToggleAutoPause = 7,
+    OpenDataFolder = 8,
 }
 
 impl TrayCommand {
@@ -67,6 +68,7 @@ impl TrayCommand {
             5 => Some(Self::ToggleAutostart),
             6 => Some(Self::Exit),
             7 => Some(Self::ToggleAutoPause),
+            8 => Some(Self::OpenDataFolder),
             _ => None,
         }
     }
@@ -304,6 +306,12 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             TrayCommand::CheckUpdate as usize,
             w!("업데이트 확인"),
         );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayCommand::OpenDataFolder as usize,
+            w!("데이터 폴더 열기"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let autostart_on = app
             .shared
@@ -364,6 +372,7 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             Some(TrayCommand::ToggleAutoPause) => app.toggle_auto_pause(),
             Some(TrayCommand::InstallUpdate) => app.confirm_install_update(),
             Some(TrayCommand::CheckUpdate) => app.request_update_check_manual(),
+            Some(TrayCommand::OpenDataFolder) => app.open_data_folder(),
             Some(TrayCommand::ToggleAutostart) => {
                 let current = app
                     .shared
