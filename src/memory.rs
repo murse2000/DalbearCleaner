@@ -15,9 +15,7 @@ use windows::Win32::System::ProcessStatus::{
     GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
-};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 use windows::core::w;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -132,8 +130,7 @@ impl PdhSampler {
             let mut total: u64 = 0;
             for &counter in &self.counters {
                 let mut value = PDH_FMT_COUNTERVALUE::default();
-                let status =
-                    PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, None, &mut value);
+                let status = PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, None, &mut value);
                 if status != 0 || value.CStatus != 0 {
                     return None;
                 }
@@ -186,7 +183,11 @@ impl Sampler {
         }
         let page = pi.PageSize as u64;
         let cached_fallback = (pi.SystemCache as u64).saturating_mul(page);
-        let cached = self.pdh.as_ref().and_then(|p| p.read()).unwrap_or(cached_fallback);
+        let cached = self
+            .pdh
+            .as_ref()
+            .and_then(|p| p.read())
+            .unwrap_or(cached_fallback);
 
         let ws_total = sum_working_sets();
 
@@ -220,17 +221,18 @@ fn sum_working_sets() -> u64 {
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 let pid = entry.th32ProcessID;
-                if pid != 0 {
-                    if let Ok(handle) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) {
-                        let mut pmc = PROCESS_MEMORY_COUNTERS {
-                            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                            ..Default::default()
-                        };
-                        if K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb).as_bool() {
-                            total = total.saturating_add(pmc.WorkingSetSize as u64);
-                        }
-                        let _ = CloseHandle(handle);
+                if pid != 0
+                    && let Ok(handle) =
+                        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
+                {
+                    let mut pmc = PROCESS_MEMORY_COUNTERS {
+                        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                        ..Default::default()
+                    };
+                    if K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb).as_bool() {
+                        total = total.saturating_add(pmc.WorkingSetSize as u64);
                     }
+                    let _ = CloseHandle(handle);
                 }
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;

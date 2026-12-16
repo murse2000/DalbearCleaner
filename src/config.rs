@@ -8,22 +8,12 @@ pub const INTERVAL_OPTIONS: [u32; 7] = [5, 10, 20, 30, 40, 50, 60];
 pub const CACHE_MIN_OPTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 pub const FREE_MAX_OPTIONS: [u32; 5] = [1024, 2048, 4096, 8192, 16384];
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub auto_clean: AutoCleanConfig,
     pub targets: TargetConfig,
     pub general: GeneralConfig,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            auto_clean: AutoCleanConfig::default(),
-            targets: TargetConfig::default(),
-            general: GeneralConfig::default(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -231,7 +221,9 @@ mod tests {
         assert_eq!(c, back);
 
         // Missing fields fall back to defaults, unknown fields are ignored.
-        let partial: Config = serde_json::from_str(r#"{"general":{"clean_on_tray_click":false},"mystery":1}"#).unwrap();
+        let partial: Config =
+            serde_json::from_str(r#"{"general":{"clean_on_tray_click":false},"mystery":1}"#)
+                .unwrap();
         assert!(!partial.general.clean_on_tray_click);
         assert!(partial.targets.working_set);
         assert!(partial.general.auto_check_updates);

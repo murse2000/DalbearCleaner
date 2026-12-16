@@ -97,7 +97,9 @@ impl UpdateState {
     pub fn is_busy(&self) -> bool {
         matches!(
             self,
-            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing { .. }
+            UpdateState::Checking
+                | UpdateState::Downloading { .. }
+                | UpdateState::Installing { .. }
         )
     }
 }
@@ -186,7 +188,10 @@ pub fn api_headers() -> String {
 }
 
 pub fn download_headers() -> String {
-    format!("User-Agent: DalbearCleaner/{}\r\n", env!("CARGO_PKG_VERSION"))
+    format!(
+        "User-Agent: DalbearCleaner/{}\r\n",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// Query the latest GitHub release. `Ok(None)` means we are up to date.
@@ -242,7 +247,11 @@ pub fn download_and_verify(update: &AvailableUpdate, dir: &Path) -> Result<PathB
 
 /// Rename the running exe to `.old`, move the verified exe into place and start it.
 /// Restores the backup if anything fails. The caller should exit on success.
-pub fn apply_update(prepared: &Path, install_path: &Path, current_version: &str) -> Result<(), String> {
+pub fn apply_update(
+    prepared: &Path,
+    install_path: &Path,
+    current_version: &str,
+) -> Result<(), String> {
     let backup = backup_path(install_path);
     let _ = std::fs::remove_file(&backup);
 
@@ -307,7 +316,10 @@ mod tests {
         assert_eq!(parse_tag_version("v0.2.0"), Some(v("0.2.0")));
         assert_eq!(parse_tag_version("V1.0.0"), Some(v("1.0.0")));
         assert_eq!(parse_tag_version("0.1.1"), Some(v("0.1.1")));
-        assert_eq!(parse_tag_version("  v0.1.1-beta.1 "), Some(Version::parse("0.1.1-beta.1").unwrap()));
+        assert_eq!(
+            parse_tag_version("  v0.1.1-beta.1 "),
+            Some(Version::parse("0.1.1-beta.1").unwrap())
+        );
         assert_eq!(parse_tag_version("latest"), None);
         assert_eq!(parse_tag_version("v"), None);
 
@@ -333,16 +345,24 @@ mod tests {
     #[test]
     fn selects_update_only_when_newer_and_assets_exist() {
         let release = parse_release(SAMPLE_JSON).unwrap();
-        let update = select_update(&release, &v("0.1.0")).unwrap().expect("update expected");
+        let update = select_update(&release, &v("0.1.0"))
+            .unwrap()
+            .expect("update expected");
         assert_eq!(update.version, v("0.2.0"));
         assert_eq!(update.exe_url, "https://example.com/DalbearCleaner.exe");
-        assert_eq!(update.sha256_url, "https://example.com/DalbearCleaner.exe.sha256");
+        assert_eq!(
+            update.sha256_url,
+            "https://example.com/DalbearCleaner.exe.sha256"
+        );
         assert_eq!(update.exe_size, 1234);
 
         assert_eq!(select_update(&release, &v("0.2.0")).unwrap(), None);
         assert_eq!(select_update(&release, &v("0.3.0")).unwrap(), None);
 
-        let bad_tag = ReleaseInfo { tag_name: "beta".into(), ..release.clone() };
+        let bad_tag = ReleaseInfo {
+            tag_name: "beta".into(),
+            ..release.clone()
+        };
         assert!(select_update(&bad_tag, &v("0.1.0")).is_err());
 
         let no_exe = ReleaseInfo {
@@ -361,7 +381,10 @@ mod tests {
     #[test]
     fn parses_checksums_and_hashes() {
         let digest = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
-        assert_eq!(parse_checksum(&format!("{digest}  DalbearCleaner.exe\n")), Some(digest.to_ascii_lowercase()));
+        assert_eq!(
+            parse_checksum(&format!("{digest}  DalbearCleaner.exe\n")),
+            Some(digest.to_ascii_lowercase())
+        );
         assert_eq!(parse_checksum(digest), Some(digest.to_ascii_lowercase()));
         assert_eq!(parse_checksum("zzzz"), None);
         assert_eq!(parse_checksum(&"a".repeat(63)), None);
@@ -374,24 +397,53 @@ mod tests {
         let release = parse_release(SAMPLE_JSON).unwrap();
         let update = select_update(&release, &v("0.1.0")).unwrap().unwrap();
 
-        assert_eq!(UpdateState::Idle.status_text(), "업데이트를 확인하지 않았습니다");
-        assert_eq!(UpdateState::Checking.primary_button(), ("확인 중...".to_string(), false));
         assert_eq!(
-            UpdateState::UpToDate { version: v("0.1.0") }.status_text(),
+            UpdateState::Idle.status_text(),
+            "업데이트를 확인하지 않았습니다"
+        );
+        assert_eq!(
+            UpdateState::Checking.primary_button(),
+            ("확인 중...".to_string(), false)
+        );
+        assert_eq!(
+            UpdateState::UpToDate {
+                version: v("0.1.0")
+            }
+            .status_text(),
             "최신 버전입니다 (v0.1.0)"
         );
         let available = UpdateState::Available(update.clone());
-        assert_eq!(available.menu_install_label(), Some("v0.2.0 업데이트 설치".to_string()));
-        assert_eq!(available.primary_button(), ("v0.2.0 설치".to_string(), true));
-        assert_eq!(available.status_text(), "새 버전 v0.2.0을(를) 사용할 수 있습니다");
         assert_eq!(
-            UpdateState::Downloading { version: v("0.2.0") }.status_text(),
+            available.menu_install_label(),
+            Some("v0.2.0 업데이트 설치".to_string())
+        );
+        assert_eq!(
+            available.primary_button(),
+            ("v0.2.0 설치".to_string(), true)
+        );
+        assert_eq!(
+            available.status_text(),
+            "새 버전 v0.2.0을(를) 사용할 수 있습니다"
+        );
+        assert_eq!(
+            UpdateState::Downloading {
+                version: v("0.2.0")
+            }
+            .status_text(),
             "v0.2.0 다운로드 중..."
         );
-        assert!(UpdateState::Installing { version: v("0.2.0") }.is_busy());
+        assert!(
+            UpdateState::Installing {
+                version: v("0.2.0")
+            }
+            .is_busy()
+        );
         assert!(!available.is_busy());
         assert_eq!(
-            UpdateState::Failed { message: "HTTP 500".into() }.status_text(),
+            UpdateState::Failed {
+                message: "HTTP 500".into()
+            }
+            .status_text(),
             "업데이트 실패: HTTP 500"
         );
         assert_eq!(UpdateState::Checking.menu_install_label(), None);

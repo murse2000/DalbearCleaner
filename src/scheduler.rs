@@ -72,7 +72,11 @@ pub fn evaluate(
     if cfg.cache_purge_enabled
         && m.cached_mb() >= cfg.cache_min_mb as u64
         && m.free_mb() < cfg.free_max_mb as u64
-        && cooldown_ok(st.last_cache_purge_secs, now_secs, CACHE_PURGE_COOLDOWN_SECS)
+        && cooldown_ok(
+            st.last_cache_purge_secs,
+            now_secs,
+            CACHE_PURGE_COOLDOWN_SECS,
+        )
     {
         return CleanAction::CachePurge;
     }
@@ -81,7 +85,8 @@ pub fn evaluate(
         return CleanAction::None;
     }
 
-    let usage_trigger = (cfg.physical_percent_enabled && m.phys_pct() > cfg.physical_percent as f64)
+    let usage_trigger = (cfg.physical_percent_enabled
+        && m.phys_pct() > cfg.physical_percent as f64)
         || (cfg.pagefile_percent_enabled && m.commit_pct() > cfg.pagefile_percent as f64)
         || (cfg.working_set_percent_enabled && m.ws_pct() > cfg.working_set_percent as f64);
 
@@ -101,10 +106,7 @@ pub fn evaluate(
 }
 
 /// True when the foreground window rectangle covers the whole monitor rectangle.
-pub fn rect_covers_monitor(
-    win: (i32, i32, i32, i32),
-    monitor: (i32, i32, i32, i32),
-) -> bool {
+pub fn rect_covers_monitor(win: (i32, i32, i32, i32), monitor: (i32, i32, i32, i32)) -> bool {
     win.0 <= monitor.0 && win.1 <= monitor.1 && win.2 >= monitor.2 && win.3 >= monitor.3
 }
 
@@ -112,7 +114,11 @@ pub fn rect_covers_monitor(
 pub fn is_ignored_shell_class(class: &str) -> bool {
     matches!(
         class,
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
     )
 }
 
@@ -123,20 +129,20 @@ pub fn is_fullscreen_foreground() -> bool {
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows::Win32::UI::Shell::{
-        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetForegroundWindow, GetWindowRect,
     };
 
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_BUSY
+        if let Ok(state) = SHQueryUserNotificationState()
+            && (state == QUNS_BUSY
                 || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                || state == QUNS_PRESENTATION_MODE
-            {
-                return true;
-            }
+                || state == QUNS_PRESENTATION_MODE)
+        {
+            return true;
         }
 
         let foreground = GetForegroundWindow();
@@ -210,7 +216,10 @@ mod tests {
         let cfg = base_cfg();
         let m = metrics(99.0, 99.0, 8000, 100);
         let st = SchedulerState::new(0);
-        assert_eq!(evaluate(&cfg, &m, 10_000, &st, false, true), CleanAction::None);
+        assert_eq!(
+            evaluate(&cfg, &m, 10_000, &st, false, true),
+            CleanAction::None
+        );
     }
 
     #[test]
@@ -237,7 +246,10 @@ mod tests {
             avail_phys: total / 10,
             ..m
         };
-        assert_eq!(evaluate(&cfg, &m90, 10, &st, false, true), CleanAction::None);
+        assert_eq!(
+            evaluate(&cfg, &m90, 10, &st, false, true),
+            CleanAction::None
+        );
     }
 
     #[test]
@@ -256,7 +268,10 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.pagefile_percent_enabled = true;
         cfg.pagefile_percent = 85;
-        assert_eq!(evaluate(&cfg, &base, 10, &st, false, true), CleanAction::Full);
+        assert_eq!(
+            evaluate(&cfg, &base, 10, &st, false, true),
+            CleanAction::Full
+        );
 
         let mut cfg = base_cfg();
         cfg.working_set_percent_enabled = true;
@@ -303,8 +318,14 @@ mod tests {
         assert_eq!(evaluate(&cfg, &m, 700, &st, false, true), CleanAction::Full);
         // A manual clean also resets the interval baseline.
         st.on_manual_clean(750);
-        assert_eq!(evaluate(&cfg, &m, 1049, &st, false, true), CleanAction::None);
-        assert_eq!(evaluate(&cfg, &m, 1050, &st, false, true), CleanAction::Full);
+        assert_eq!(
+            evaluate(&cfg, &m, 1049, &st, false, true),
+            CleanAction::None
+        );
+        assert_eq!(
+            evaluate(&cfg, &m, 1050, &st, false, true),
+            CleanAction::Full
+        );
     }
 
     #[test]
@@ -325,14 +346,29 @@ mod tests {
         let mut st = SchedulerState::new(0);
 
         // Only cache condition met -> no purge.
-        assert_eq!(evaluate(&cfg, &make(2000, 4096), 10, &st, false, true), CleanAction::None);
+        assert_eq!(
+            evaluate(&cfg, &make(2000, 4096), 10, &st, false, true),
+            CleanAction::None
+        );
         // Only free condition met -> no purge.
-        assert_eq!(evaluate(&cfg, &make(1023, 1000), 10, &st, false, true), CleanAction::None);
+        assert_eq!(
+            evaluate(&cfg, &make(1023, 1000), 10, &st, false, true),
+            CleanAction::None
+        );
         // Both met -> purge, even when no clean targets are enabled.
-        assert_eq!(evaluate(&cfg, &make(1024, 4095), 10, &st, false, false), CleanAction::CachePurge);
+        assert_eq!(
+            evaluate(&cfg, &make(1024, 4095), 10, &st, false, false),
+            CleanAction::CachePurge
+        );
         st.on_cache_purge(10);
-        assert_eq!(evaluate(&cfg, &make(2000, 1000), 69, &st, false, true), CleanAction::None);
-        assert_eq!(evaluate(&cfg, &make(2000, 1000), 70, &st, false, true), CleanAction::CachePurge);
+        assert_eq!(
+            evaluate(&cfg, &make(2000, 1000), 69, &st, false, true),
+            CleanAction::None
+        );
+        assert_eq!(
+            evaluate(&cfg, &make(2000, 1000), 70, &st, false, true),
+            CleanAction::CachePurge
+        );
     }
 
     #[test]
@@ -353,7 +389,10 @@ mod tests {
             cached_bytes: 2048 * MIB,
         };
         let st = SchedulerState::new(0);
-        assert_eq!(evaluate(&cfg, &m, 10, &st, false, true), CleanAction::CachePurge);
+        assert_eq!(
+            evaluate(&cfg, &m, 10, &st, false, true),
+            CleanAction::CachePurge
+        );
     }
 
     #[test]
@@ -376,10 +415,16 @@ mod tests {
             cached_bytes: 2048 * MIB,
         };
         let st = SchedulerState::new(0);
-        assert_eq!(evaluate(&cfg, &m, 10_000, &st, true, true), CleanAction::None);
+        assert_eq!(
+            evaluate(&cfg, &m, 10_000, &st, true, true),
+            CleanAction::None
+        );
 
         cfg.skip_fullscreen = false;
-        assert_eq!(evaluate(&cfg, &m, 10_000, &st, true, true), CleanAction::CachePurge);
+        assert_eq!(
+            evaluate(&cfg, &m, 10_000, &st, true, true),
+            CleanAction::CachePurge
+        );
     }
 
     #[test]
@@ -399,13 +444,19 @@ mod tests {
             cached_bytes: 0,
         };
         let st = SchedulerState::new(0);
-        assert_eq!(evaluate(&cfg, &m, 10_000, &st, false, false), CleanAction::None);
+        assert_eq!(
+            evaluate(&cfg, &m, 10_000, &st, false, false),
+            CleanAction::None
+        );
     }
 
     #[test]
     fn fullscreen_geometry_helpers() {
         assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
-        assert!(rect_covers_monitor((-10, -10, 1930, 1090), (0, 0, 1920, 1080)));
+        assert!(rect_covers_monitor(
+            (-10, -10, 1930, 1090),
+            (0, 0, 1920, 1080)
+        ));
         assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
         assert!(is_ignored_shell_class("Progman"));
         assert!(is_ignored_shell_class("Shell_TrayWnd"));

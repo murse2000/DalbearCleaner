@@ -17,8 +17,8 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::SetSystemFileCacheSize;
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_QUOTA,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::core::{s, w};
 
@@ -168,16 +168,18 @@ pub fn run_cache_purge() -> CleanReport {
 
 fn execute_target(target: TargetKind) -> bool {
     match target {
-        TargetKind::FileCache => unsafe { SetSystemFileCacheSize(usize::MAX, usize::MAX, 0).is_ok() },
-        TargetKind::WorkingSet => {
-            purge_command(MEMORY_EMPTY_WORKING_SETS) || trim_each_process()
-        }
+        TargetKind::FileCache => unsafe {
+            SetSystemFileCacheSize(usize::MAX, usize::MAX, 0).is_ok()
+        },
+        TargetKind::WorkingSet => purge_command(MEMORY_EMPTY_WORKING_SETS) || trim_each_process(),
         TargetKind::StandbyLowPriority => purge_command(MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST),
-        TargetKind::RegistryCache => nt_set_system_information(
-            SYSTEM_REGISTRY_RECONCILIATION_INFORMATION,
-            std::ptr::null_mut(),
-            0,
-        ) >= 0,
+        TargetKind::RegistryCache => {
+            nt_set_system_information(
+                SYSTEM_REGISTRY_RECONCILIATION_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+            ) >= 0
+        }
         TargetKind::CombineMemory => combine_memory(),
         TargetKind::StandbyList => purge_command(MEMORY_PURGE_STANDBY_LIST),
         TargetKind::ModifiedPageList => purge_command(MEMORY_FLUSH_MODIFIED_LIST),
@@ -243,15 +245,18 @@ fn trim_each_process() -> bool {
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 let pid = entry.th32ProcessID;
-                if pid != 0 && pid != own_pid {
-                    if let Ok(handle) =
-                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid)
-                    {
-                        if EmptyWorkingSet(handle).is_ok() {
-                            trimmed_any = true;
-                        }
-                        let _ = CloseHandle(handle);
+                if pid != 0
+                    && pid != own_pid
+                    && let Ok(handle) = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                        false,
+                        pid,
+                    )
+                {
+                    if EmptyWorkingSet(handle).is_ok() {
+                        trimmed_any = true;
                     }
+                    let _ = CloseHandle(handle);
                 }
                 if Process32NextW(snapshot, &mut entry).is_err() {
                     break;

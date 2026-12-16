@@ -99,7 +99,8 @@ pub fn is_enabled() -> bool {
 /// Create or delete the logon task.
 pub fn set_enabled(enable: bool) -> Result<(), String> {
     if enable {
-        let exe = std::env::current_exe().map_err(|e| format!("실행 파일 경로를 찾을 수 없습니다: {e}"))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("실행 파일 경로를 찾을 수 없습니다: {e}"))?;
         let exe_str = exe.to_string_lossy().to_string();
         let xml = task_xml(&exe_str, &current_user_id());
 

@@ -14,7 +14,7 @@ pub fn format_int(n: u64) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     let len = digits.len();
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -34,7 +34,11 @@ pub fn format_bytes_as_mb(bytes: u64) -> String {
 
 /// One decimal percentage: 14.285 -> "14.3%".
 pub fn format_percent(pct: f64) -> String {
-    let pct = if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 0.0 };
+    let pct = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     format!("{pct:.1}%")
 }
 

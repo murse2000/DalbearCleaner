@@ -22,7 +22,10 @@ fn timestamp() -> (String, String) {
     let st = unsafe { GetLocalTime() };
     (
         format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay),
-        format!("{:02}:{:02}:{:02}.{:03}", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds),
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+        ),
     )
 }
 
