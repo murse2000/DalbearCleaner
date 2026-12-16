@@ -2,13 +2,14 @@
 
 use crate::cleaner::{self, CleanKind, CleanReport};
 use crate::config::{self, Config};
+use crate::history::{self, CleanHistory, CleanRecord};
 use crate::log;
 use crate::memory::{Metrics, Sampler};
 use crate::scheduler::{self, CleanAction, SchedulerState};
 use crate::tray::{self, Tray};
 use crate::ui::{self, Page, Ui};
 use crate::updater::{self, AvailableUpdate, UpdateState};
-use crate::util::{format_freed_phrase, local_time_hms, wide};
+use crate::util::{format_freed_phrase, local_datetime, local_time_hms, wide};
 use semver::Version;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -119,6 +120,7 @@ pub struct Shared {
     pub metrics: Mutex<Metrics>,
     pub last_report: Mutex<Option<CleanReport>>,
     pub update_state: Mutex<UpdateState>,
+    pub history: Mutex<CleanHistory>,
     pub cleaning: AtomicBool,
     pub shutdown: AtomicBool,
     pub hwnd: AtomicIsize,
@@ -137,6 +139,7 @@ impl Shared {
             metrics: Mutex::new(Metrics::default()),
             last_report: Mutex::new(None),
             update_state: Mutex::new(UpdateState::Idle),
+            history: Mutex::new(CleanHistory::default()),
             cleaning: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
@@ -190,6 +193,13 @@ impl Shared {
         } else {
             Some(HWND(raw as *mut c_void))
         }
+    }
+
+    /// Append a clean record (newest first) and return the updated snapshot.
+    pub fn record_clean(&self, record: CleanRecord) -> CleanHistory {
+        let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(record);
+        guard.clone()
     }
 
     /// Queue a manual update check. The engine thread alone claims `update_busy`.
@@ -356,9 +366,16 @@ pub struct App {
 }
 
 impl App {
-    fn new(config: Config, args: AppArgs, startup_warning: Option<String>) -> Self {
+    fn new(
+        config: Config,
+        args: AppArgs,
+        startup_warning: Option<String>,
+        history: CleanHistory,
+    ) -> Self {
+        let shared = Arc::new(Shared::new(config));
+        *shared.history.lock().unwrap_or_else(|e| e.into_inner()) = history;
         Self {
-            shared: Arc::new(Shared::new(config)),
+            shared,
             hwnd: HWND::default(),
             tray: Tray::default(),
             ui: Ui::default(),
@@ -1260,6 +1277,12 @@ fn run_clean(
         report.failed.join(", ")
     ));
 
+    let record = history::record_from_report(&report, manual, local_datetime());
+    let snapshot = shared.record_clean(record);
+    if let Err(err) = history::save(&snapshot) {
+        log::warn(&format!("정리 기록 저장 실패: {err}"));
+    }
+
     *shared.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
     {
         let _guard = shared
@@ -1586,7 +1609,7 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
         return 1;
     }
 
-    let app = Box::new(App::new(config, args, startup_warning));
+    let app = Box::new(App::new(config, args, startup_warning, history::load()));
     let app_ptr = Box::into_raw(app);
 
     let created = unsafe {
@@ -1742,6 +1765,31 @@ mod tests {
             notes: String::new(),
             html_url: String::new(),
         })
+    }
+
+    #[test]
+    fn record_clean_prepends_records_and_returns_snapshot() {
+        let shared = Shared::new(Config::default());
+        let first = CleanRecord {
+            time: "2026-12-17 10:00".into(),
+            manual: false,
+            kind: history::RecordKind::Full,
+            freed_bytes: 100,
+            duration_ms: 1,
+            succeeded: vec!["워킹 셋".into()],
+            failed: vec![],
+        };
+        let second = CleanRecord {
+            time: "2026-12-17 10:05".into(),
+            ..first.clone()
+        };
+        assert_eq!(
+            shared.record_clean(first.clone()).records,
+            vec![first.clone()]
+        );
+        let snapshot = shared.record_clean(second.clone());
+        assert_eq!(snapshot.records, vec![second, first]);
+        assert_eq!(*shared.history.lock().unwrap(), snapshot);
     }
 
     #[test]
