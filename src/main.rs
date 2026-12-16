@@ -73,10 +73,12 @@ fn main() {
         app::InstanceLock::Unavailable => None,
     };
 
+    let mut startup_warning: Option<String> = None;
     let mut cfg = config::load();
     cfg.general.run_at_startup = autostart::refresh_task_if_enabled(cfg.general.run_at_startup);
     if let Err(err) = config::save(&cfg) {
         log::warn(&format!("설정 저장 실패: {err}"));
+        startup_warning = Some(err);
     }
     cleanup_old_executable_with_retry();
     log::info(&format!(
@@ -86,7 +88,7 @@ fn main() {
         parsed.updated_from
     ));
 
-    let code = app::run(cfg, parsed);
+    let code = app::run(cfg, parsed, startup_warning);
     log::info(&format!("DalbearCleaner 종료 (code={code})"));
     std::process::exit(code);
 }

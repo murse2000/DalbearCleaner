@@ -51,6 +51,9 @@ pub const WM_APP_UPDATE_EXIT: u32 = WM_APP + 6;
 pub const WM_APP_AUTOSTART_DONE: u32 = WM_APP + 7;
 
 const TIMER_INSTALLED_NOTIFY: usize = 1;
+const TIMER_TRAY_RETRY: usize = 2;
+const TIMER_STARTUP_WARNING: usize = 3;
+const TRAY_RETRY_ATTEMPTS: u32 = 10;
 const SHOW_WINDOW_MESSAGE: windows::core::PCWSTR = w!("DalbearCleaner.ShowWindow");
 const TASKBAR_CREATED_MESSAGE: windows::core::PCWSTR = w!("TaskbarCreated");
 
@@ -93,6 +96,19 @@ pub struct CleanRequest {
     pub manual: bool,
 }
 
+/// Which kind of notification balloon was shown most recently.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BalloonKind {
+    #[default]
+    Other,
+    UpdateAvailable,
+}
+
+/// Only an update-availability balloon should open the install confirmation.
+pub fn balloon_click_installs(kind: BalloonKind, state: &UpdateState) -> bool {
+    kind == BalloonKind::UpdateAvailable && matches!(state, UpdateState::Available(_))
+}
+
 pub struct AutostartOutcome {
     pub want: bool,
     pub result: Result<(), String>,
@@ -103,7 +119,6 @@ pub struct Shared {
     pub metrics: Mutex<Metrics>,
     pub last_report: Mutex<Option<CleanReport>>,
     pub update_state: Mutex<UpdateState>,
-    pub manual_clean: AtomicBool,
     pub cleaning: AtomicBool,
     pub shutdown: AtomicBool,
     pub hwnd: AtomicIsize,
@@ -122,7 +137,6 @@ impl Shared {
             metrics: Mutex::new(Metrics::default()),
             last_report: Mutex::new(None),
             update_state: Mutex::new(UpdateState::Idle),
-            manual_clean: AtomicBool::new(false),
             cleaning: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
@@ -150,14 +164,18 @@ impl Shared {
     }
 
     pub fn take_clean_request(&self) -> Option<CleanRequest> {
-        self.clean_request
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        let mut pending = self.clean_request.lock().unwrap_or_else(|e| e.into_inner());
+        let request = pending.take()?;
+        // Mark in-progress while still holding the mutex so `request_manual_clean`
+        // cannot slip a second request between take and flag update.
+        self.cleaning.store(true, Ordering::SeqCst);
+        Some(request)
     }
 
-    /// Wake the engine thread from its timed wait.
+    /// Wake the engine thread from its timed wait. Lock the condvar mutex so a
+    /// notification cannot be lost between the engine's flag check and wait.
     pub fn wake(&self) {
+        let _guard = self.clean_request.lock().unwrap_or_else(|e| e.into_inner());
         self.clean_cv.notify_all();
     }
 
@@ -328,6 +346,9 @@ pub struct App {
     pending_exit: bool,
     pub(crate) update_state: UpdateState,
     update_notice: UpdateNotice,
+    last_balloon: BalloonKind,
+    startup_warning: Option<String>,
+    tray_retry_count: u32,
     updated_from: Option<String>,
     autostart_arg: bool,
     show_request_msg: u32,
@@ -335,7 +356,7 @@ pub struct App {
 }
 
 impl App {
-    fn new(config: Config, args: AppArgs) -> Self {
+    fn new(config: Config, args: AppArgs, startup_warning: Option<String>) -> Self {
         Self {
             shared: Arc::new(Shared::new(config)),
             hwnd: HWND::default(),
@@ -345,6 +366,9 @@ impl App {
             pending_exit: false,
             update_state: UpdateState::Idle,
             update_notice: UpdateNotice::new(),
+            last_balloon: BalloonKind::Other,
+            startup_warning,
+            tray_retry_count: 0,
             updated_from: args.updated_from,
             autostart_arg: args.autostart,
             show_request_msg: 0,
@@ -368,7 +392,10 @@ impl App {
 
         self.tray = Tray::new(self.hwnd);
         let initial_tip = tray::format_tooltip(&self.shared.current_metrics());
-        self.tray.add(WM_APP_TRAY, &initial_tip);
+        if !self.tray.add(WM_APP_TRAY, &initial_tip) {
+            log::warn("트레이 아이콘 등록 실패, 재시도 예약");
+            self.schedule_tray_retry();
+        }
 
         self.ui = ui::create(self.hwnd);
         let cfg = self
@@ -394,6 +421,11 @@ impl App {
         if self.updated_from.is_some() {
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_INSTALLED_NOTIFY, 800, None);
+            }
+        }
+        if self.startup_warning.is_some() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_STARTUP_WARNING, 1200, None);
             }
         }
 
@@ -423,13 +455,18 @@ impl App {
     }
 
     pub fn on_balloon_click(&mut self) {
+        let kind = self.last_balloon;
+        self.last_balloon = BalloonKind::Other;
+        if kind != BalloonKind::UpdateAvailable {
+            return;
+        }
         let state = self
             .shared
             .update_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if matches!(state, UpdateState::Available(_)) {
+        if balloon_click_installs(kind, &state) {
             self.update_state = state;
             self.confirm_install_update();
         }
@@ -586,6 +623,10 @@ impl App {
         self.cleaning || self.shared.cleaning.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn cleaning_in_progress(&self) -> bool {
+        self.is_cleaning()
+    }
+
     fn exit_app(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.shared.wake();
@@ -596,7 +637,15 @@ impl App {
     }
 
     fn balloon(&mut self, title: &str, text: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
+        self.last_balloon = BalloonKind::Other;
         self.tray.balloon(title, text, flags);
+    }
+
+    fn update_available_balloon(&mut self, version: &Version) {
+        let text = format!("새 버전 v{version}을(를) 사용할 수 있습니다. 클릭하여 설치하세요.");
+        self.last_balloon = BalloonKind::UpdateAvailable;
+        self.tray
+            .balloon("DalbearCleaner 업데이트", &text, NIIF_INFO);
     }
 
     fn set_update_state(&mut self, state: UpdateState) {
@@ -859,7 +908,7 @@ impl App {
         self.tray.set_state(true, &tray::cleaning_tooltip());
     }
 
-    fn on_clean_done(&mut self, _manual: bool) {
+    fn on_clean_done(&mut self, manual: bool) {
         self.cleaning = false;
         let report = self
             .shared
@@ -867,7 +916,7 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let is_manual = self.shared.manual_clean.load(Ordering::SeqCst);
+        let is_manual = manual;
         let cfg = self
             .shared
             .config
@@ -920,11 +969,8 @@ impl App {
                 if let UpdateState::Available(update) = &state
                     && self.update_notice.should_announce(&state)
                 {
-                    let text = format!(
-                        "새 버전 v{}을(를) 사용할 수 있습니다. 클릭하여 설치하세요.",
-                        update.version
-                    );
-                    self.balloon("DalbearCleaner 업데이트", &text, NIIF_INFO);
+                    let version = update.version.clone();
+                    self.update_available_balloon(&version);
                 }
             }
             2 => {
@@ -958,17 +1004,75 @@ impl App {
                 };
                 self.balloon("업데이트 완료", &text, NIIF_INFO);
             }
+        } else if id == TIMER_TRAY_RETRY {
+            self.retry_tray_add();
+        } else if id == TIMER_STARTUP_WARNING {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_STARTUP_WARNING);
+            }
+            if let Some(err) = self.startup_warning.take() {
+                self.notify_config_save_failure(&err);
+            }
         }
     }
 
-    fn readd_tray(&mut self) {
-        let cleaning = self.cleaning || self.shared.cleaning.load(Ordering::SeqCst);
+    fn current_tray_tip_and_state(&self) -> (String, bool) {
+        let cleaning = self.is_cleaning();
         let tip = if cleaning {
             tray::cleaning_tooltip()
         } else {
             tray::format_tooltip(&self.shared.current_metrics())
         };
-        self.tray.readd(WM_APP_TRAY, &tip, cleaning);
+        (tip, cleaning)
+    }
+
+    fn schedule_tray_retry(&mut self) {
+        self.tray_retry_count = 0;
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_TRAY_RETRY, 1000, None);
+        }
+    }
+
+    fn retry_tray_add(&mut self) {
+        if self.tray.is_added() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_RETRY);
+            }
+            return;
+        }
+        let (tip, cleaning) = self.current_tray_tip_and_state();
+        if self.tray.add(WM_APP_TRAY, &tip) {
+            if cleaning {
+                self.tray.set_state(true, &tip);
+            }
+            self.tray_retry_count = 0;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_RETRY);
+            }
+            log::info("트레이 아이콘 등록 재시도 성공");
+            return;
+        }
+        self.tray_retry_count = self.tray_retry_count.saturating_add(1);
+        if self.tray_retry_count >= TRAY_RETRY_ATTEMPTS {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_RETRY);
+            }
+            log::error("트레이 아이콘 등록 재시도 한도를 초과했습니다");
+        }
+    }
+
+    fn readd_tray(&mut self) {
+        let (tip, cleaning) = self.current_tray_tip_and_state();
+        if self.tray.readd(WM_APP_TRAY, &tip, cleaning) {
+            self.tray_retry_count = 0;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TRAY_RETRY);
+            }
+            log::info("트레이 아이콘 재등록 완료");
+        } else {
+            log::warn("트레이 아이콘 재등록 실패, 재시도 예약");
+            self.schedule_tray_retry();
+        }
     }
 }
 
@@ -1111,13 +1215,19 @@ fn run_clean(
     kind: CleanKind,
     manual: bool,
 ) {
+    {
+        let _guard = shared
+            .clean_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shared.cleaning.store(true, Ordering::SeqCst);
+    }
     let targets = shared
         .config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .targets
         .clone();
-    shared.cleaning.store(true, Ordering::SeqCst);
     post_to_ui(shared, WM_APP_CLEAN_START, usize::from(manual), 0);
 
     let report = match kind {
@@ -1150,9 +1260,14 @@ fn run_clean(
         report.failed.join(", ")
     ));
 
-    shared.manual_clean.store(manual, Ordering::SeqCst);
     *shared.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
-    shared.cleaning.store(false, Ordering::SeqCst);
+    {
+        let _guard = shared
+            .clean_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shared.cleaning.store(false, Ordering::SeqCst);
+    }
     post_to_ui(shared, WM_APP_CLEAN_DONE, usize::from(manual), 0);
 }
 
@@ -1440,7 +1555,7 @@ unsafe extern "system" fn main_wndproc(
     }
 }
 
-pub fn run(config: Config, args: AppArgs) -> i32 {
+pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i32 {
     let hinst = unsafe {
         GetModuleHandleW(None)
             .map(|m| HINSTANCE(m.0))
@@ -1471,7 +1586,7 @@ pub fn run(config: Config, args: AppArgs) -> i32 {
         return 1;
     }
 
-    let app = Box::new(App::new(config, args));
+    let app = Box::new(App::new(config, args, startup_warning));
     let app_ptr = Box::into_raw(app);
 
     let created = unsafe {
@@ -1630,6 +1745,62 @@ mod tests {
     }
 
     #[test]
+    fn balloon_click_opens_install_only_for_update_balloon() {
+        let available = available_update("0.2.0");
+        assert!(!balloon_click_installs(BalloonKind::Other, &available));
+        assert!(!balloon_click_installs(
+            BalloonKind::UpdateAvailable,
+            &UpdateState::Idle
+        ));
+        assert!(!balloon_click_installs(
+            BalloonKind::UpdateAvailable,
+            &UpdateState::Failed {
+                message: "x".into()
+            }
+        ));
+        assert!(balloon_click_installs(
+            BalloonKind::UpdateAvailable,
+            &available
+        ));
+    }
+
+    #[test]
+    fn take_clean_request_marks_cleaning_atomically() {
+        let shared = Shared::new(Config::default());
+        assert!(shared.request_manual_clean());
+        let req = shared.take_clean_request().expect("queued request");
+        assert!(req.manual);
+        assert_eq!(req.kind, CleanKind::Full);
+        assert!(shared.cleaning.load(Ordering::SeqCst));
+        assert!(!shared.request_manual_clean());
+        shared.cleaning.store(false, Ordering::SeqCst);
+        assert!(shared.request_manual_clean());
+    }
+
+    #[test]
+    fn wake_blocks_on_clean_request_mutex_before_notifying() {
+        let shared = Arc::new(Shared::new(Config::default()));
+        let guard = shared.clean_request.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let waker = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let _ = started_tx.send(());
+                shared.wake();
+            })
+        };
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let finished_while_locked = waker.is_finished();
+        drop(guard);
+        waker.join().unwrap();
+        assert!(
+            !finished_while_locked,
+            "wake must wait for the condvar mutex"
+        );
+    }
+
+    #[test]
     fn autostart_background_work_is_single_flight_and_delivers_outcome_once() {
         let shared = Shared::new(Config::default());
         assert!(shared.begin_autostart_work());
@@ -1698,6 +1869,10 @@ mod tests {
             }
         );
         assert!(shared.take_clean_request().is_none());
+        // Taking a request marks the clean as in progress until it finishes.
+        assert!(shared.cleaning.load(Ordering::SeqCst));
+        assert!(!shared.request_manual_clean());
+        shared.cleaning.store(false, Ordering::SeqCst);
         assert!(shared.request_manual_clean());
 
         let shared = Shared::new(Config::default());

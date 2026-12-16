@@ -12,8 +12,8 @@ use windows::Win32::UI::Shell::{
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, IsWindow,
+    LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
     SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
 };
 use windows::core::{PCWSTR, w};
@@ -117,20 +117,29 @@ impl Tray {
     }
 
     /// Register the tray icon. `tip` becomes the initial hover tooltip.
-    pub fn add(&mut self, callback_message: u32, tip: &str) {
+    /// Returns false when the shell rejects NIM_ADD (e.g. Explorer not ready).
+    pub fn add(&mut self, callback_message: u32, tip: &str) -> bool {
         let mut nid = self.nid(callback_message);
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.hIcon = self.icon_normal;
         copy_utf16(&mut nid.szTip, tip);
-        unsafe {
+        let ok = unsafe {
             let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
             if ok {
                 let version_nid = self.nid(callback_message);
                 let _ = Shell_NotifyIconW(NIM_SETVERSION, &version_nid);
-                self.added = true;
-                self.last_tip = tip.to_string();
             }
+            ok
+        };
+        if ok {
+            self.added = true;
+            self.last_tip = tip.to_string();
         }
+        ok
+    }
+
+    pub fn is_added(&self) -> bool {
+        self.added
     }
 
     pub fn remove(&mut self) {
@@ -146,13 +155,14 @@ impl Tray {
     }
 
     /// Re-register the icon after Explorer restarts (`TaskbarCreated`).
-    pub fn readd(&mut self, callback_message: u32, tip: &str, cleaning: bool) {
+    pub fn readd(&mut self, callback_message: u32, tip: &str, cleaning: bool) -> bool {
         self.added = false;
         self.last_tip.clear();
-        self.add(callback_message, tip);
-        if cleaning {
+        let ok = self.add(callback_message, tip);
+        if ok && cleaning {
             self.set_state(true, tip);
         }
+        ok
     }
 
     pub fn set_tip(&mut self, tip: &str) {
@@ -238,9 +248,21 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             return;
         };
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open as usize, w!("열기"));
+        let targets_enabled = app
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .targets
+            .any_enabled();
+        let clean_flags = if targets_enabled && !app.cleaning_in_progress() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
         let _ = AppendMenuW(
             menu,
-            MF_STRING,
+            clean_flags,
             TrayCommand::CleanNow as usize,
             w!("지금 정리"),
         );
@@ -307,6 +329,11 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
         // MSDN: post a benign message so the menu dismisses correctly.
         let _ = PostMessageW(Some(app.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+
+        // The modal menu loop can dispatch a shutdown/update-exit message.
+        if app.shared.shutdown.load(Ordering::SeqCst) || !IsWindow(Some(app.hwnd)).as_bool() {
+            return;
+        }
 
         match TrayCommand::from_id(chosen.0 as u32) {
             Some(TrayCommand::Open) => app.show_window(),
