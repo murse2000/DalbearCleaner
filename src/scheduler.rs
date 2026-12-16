@@ -1,0 +1,414 @@
+//! Pure auto-clean policy evaluation and full-screen detection.
+
+use crate::config::AutoCleanConfig;
+use crate::memory::Metrics;
+
+pub const USAGE_COOLDOWN_SECS: u64 = 300;
+pub const CACHE_PURGE_COOLDOWN_SECS: u64 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanAction {
+    None,
+    /// Clean the targets selected in settings.
+    Full,
+    /// Anti-stutter: purge the standby cache only.
+    CachePurge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerState {
+    pub start_secs: u64,
+    pub last_clean_secs: Option<u64>,
+    pub last_usage_clean_secs: Option<u64>,
+    pub last_cache_purge_secs: Option<u64>,
+}
+
+impl SchedulerState {
+    pub fn new(start_secs: u64) -> Self {
+        Self {
+            start_secs,
+            last_clean_secs: None,
+            last_usage_clean_secs: None,
+            last_cache_purge_secs: None,
+        }
+    }
+
+    /// Any full clean (manual or automatic) resets the interval and usage cooldown.
+    pub fn on_full_clean(&mut self, now_secs: u64) {
+        self.last_clean_secs = Some(now_secs);
+        self.last_usage_clean_secs = Some(now_secs);
+    }
+
+    pub fn on_manual_clean(&mut self, now_secs: u64) {
+        self.on_full_clean(now_secs);
+    }
+
+    pub fn on_cache_purge(&mut self, now_secs: u64) {
+        self.last_cache_purge_secs = Some(now_secs);
+    }
+}
+
+fn cooldown_ok(last: Option<u64>, now: u64, cooldown: u64) -> bool {
+    match last {
+        None => true,
+        Some(t) => now.saturating_sub(t) >= cooldown,
+    }
+}
+
+/// Decide what automatic cleaning (if any) should run right now.
+pub fn evaluate(
+    cfg: &AutoCleanConfig,
+    m: &Metrics,
+    now_secs: u64,
+    st: &SchedulerState,
+    fullscreen: bool,
+    any_targets: bool,
+) -> CleanAction {
+    if fullscreen && cfg.skip_fullscreen {
+        return CleanAction::None;
+    }
+
+    // Anti-stutter cache purge: only when BOTH thresholds are met.
+    if cfg.cache_purge_enabled
+        && m.cached_mb() >= cfg.cache_min_mb as u64
+        && m.free_mb() < cfg.free_max_mb as u64
+        && cooldown_ok(st.last_cache_purge_secs, now_secs, CACHE_PURGE_COOLDOWN_SECS)
+    {
+        return CleanAction::CachePurge;
+    }
+
+    if !any_targets {
+        return CleanAction::None;
+    }
+
+    let usage_trigger = (cfg.physical_percent_enabled && m.phys_pct() > cfg.physical_percent as f64)
+        || (cfg.pagefile_percent_enabled && m.commit_pct() > cfg.pagefile_percent as f64)
+        || (cfg.working_set_percent_enabled && m.ws_pct() > cfg.working_set_percent as f64);
+
+    if usage_trigger && cooldown_ok(st.last_usage_clean_secs, now_secs, USAGE_COOLDOWN_SECS) {
+        return CleanAction::Full;
+    }
+
+    if cfg.interval_enabled {
+        let baseline = st.last_clean_secs.unwrap_or(st.start_secs);
+        let interval = cfg.interval_minutes as u64 * 60;
+        if now_secs >= baseline.saturating_add(interval) {
+            return CleanAction::Full;
+        }
+    }
+
+    CleanAction::None
+}
+
+/// True when the foreground window rectangle covers the whole monitor rectangle.
+pub fn rect_covers_monitor(
+    win: (i32, i32, i32, i32),
+    monitor: (i32, i32, i32, i32),
+) -> bool {
+    win.0 <= monitor.0 && win.1 <= monitor.1 && win.2 >= monitor.2 && win.3 >= monitor.3
+}
+
+/// Shell/desktop window classes that must never count as a full-screen app.
+pub fn is_ignored_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+/// Heuristic: a game, video or presentation is currently full screen.
+pub fn is_fullscreen_foreground() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect,
+    };
+
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_BUSY
+                || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_PRESENTATION_MODE
+            {
+                return true;
+            }
+        }
+
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(foreground, &mut class_buf);
+        if len > 0 {
+            let class = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if is_ignored_shell_class(&class) {
+                return false;
+            }
+        }
+
+        let mut wr = RECT::default();
+        if GetWindowRect(foreground, &mut wr).is_err() {
+            return false;
+        }
+        let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+        if monitor.0.is_null() {
+            return false;
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return false;
+        }
+        let win = (wr.left, wr.top, wr.right, wr.bottom);
+        let mon = (
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        );
+        rect_covers_monitor(win, mon)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::MIB;
+
+    /// 16 GiB machine with 8 GiB free (50% physical usage), commit 20 GiB.
+    fn metrics(commit_pct: f64, ws_pct: f64, cached_mb: u64, free_mb: u64) -> Metrics {
+        let total = 16 * 1024 * MIB;
+        let commit_total = 20 * 1024 * MIB;
+        Metrics {
+            total_phys: total,
+            avail_phys: free_mb * MIB,
+            commit_total,
+            commit_used: (commit_total as f64 * commit_pct / 100.0) as u64,
+            ws_total: (total as f64 * ws_pct / 100.0) as u64,
+            cached_bytes: cached_mb * MIB,
+        }
+    }
+
+    fn base_cfg() -> AutoCleanConfig {
+        AutoCleanConfig {
+            skip_fullscreen: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn defaults_do_nothing() {
+        let cfg = base_cfg();
+        let m = metrics(99.0, 99.0, 8000, 100);
+        let st = SchedulerState::new(0);
+        assert_eq!(evaluate(&cfg, &m, 10_000, &st, false, true), CleanAction::None);
+    }
+
+    #[test]
+    fn physical_threshold_triggers_full_clean() {
+        let mut cfg = base_cfg();
+        cfg.physical_percent_enabled = true;
+        cfg.physical_percent = 90;
+        // Total is divisible by 20 so 5% and 10% are exact in bytes.
+        let total = 16_000 * MIB;
+        // 95% used => free 5% = 800 MB of 16000 MB
+        let m = Metrics {
+            total_phys: total,
+            avail_phys: total / 20,
+            commit_total: total,
+            commit_used: 0,
+            ws_total: 0,
+            cached_bytes: 0,
+        };
+        let st = SchedulerState::new(0);
+        assert_eq!(evaluate(&cfg, &m, 10, &st, false, true), CleanAction::Full);
+
+        // Exactly 90% is not "over 90%".
+        let m90 = Metrics {
+            avail_phys: total / 10,
+            ..m
+        };
+        assert_eq!(evaluate(&cfg, &m90, 10, &st, false, true), CleanAction::None);
+    }
+
+    #[test]
+    fn pagefile_and_working_set_thresholds_trigger() {
+        let total = 16 * 1024 * MIB;
+        let base = Metrics {
+            total_phys: total,
+            avail_phys: total / 2,
+            commit_total: 1000,
+            commit_used: 900,
+            ws_total: 0,
+            cached_bytes: 0,
+        };
+        let st = SchedulerState::new(0);
+
+        let mut cfg = base_cfg();
+        cfg.pagefile_percent_enabled = true;
+        cfg.pagefile_percent = 85;
+        assert_eq!(evaluate(&cfg, &base, 10, &st, false, true), CleanAction::Full);
+
+        let mut cfg = base_cfg();
+        cfg.working_set_percent_enabled = true;
+        cfg.working_set_percent = 80;
+        let m = Metrics {
+            ws_total: total * 81 / 100,
+            ..base
+        };
+        assert_eq!(evaluate(&cfg, &m, 10, &st, false, true), CleanAction::Full);
+    }
+
+    #[test]
+    fn usage_cooldown_prevents_back_to_back_cleans() {
+        let mut cfg = base_cfg();
+        cfg.physical_percent_enabled = true;
+        cfg.physical_percent = 50;
+        let total = 16 * 1024 * MIB;
+        let m = Metrics {
+            total_phys: total,
+            avail_phys: total / 4, // 75% used
+            commit_total: total,
+            commit_used: 0,
+            ws_total: 0,
+            cached_bytes: 0,
+        };
+        let mut st = SchedulerState::new(0);
+        assert_eq!(evaluate(&cfg, &m, 100, &st, false, true), CleanAction::Full);
+        st.on_full_clean(100);
+        assert_eq!(evaluate(&cfg, &m, 399, &st, false, true), CleanAction::None);
+        assert_eq!(evaluate(&cfg, &m, 400, &st, false, true), CleanAction::Full);
+    }
+
+    #[test]
+    fn interval_cleans_regardless_of_usage() {
+        let mut cfg = base_cfg();
+        cfg.interval_enabled = true;
+        cfg.interval_minutes = 5;
+        let m = metrics(10.0, 10.0, 0, 8000);
+        let mut st = SchedulerState::new(100);
+        assert_eq!(evaluate(&cfg, &m, 399, &st, false, true), CleanAction::None);
+        assert_eq!(evaluate(&cfg, &m, 400, &st, false, true), CleanAction::Full);
+        st.on_full_clean(400);
+        assert_eq!(evaluate(&cfg, &m, 699, &st, false, true), CleanAction::None);
+        assert_eq!(evaluate(&cfg, &m, 700, &st, false, true), CleanAction::Full);
+        // A manual clean also resets the interval baseline.
+        st.on_manual_clean(750);
+        assert_eq!(evaluate(&cfg, &m, 1049, &st, false, true), CleanAction::None);
+        assert_eq!(evaluate(&cfg, &m, 1050, &st, false, true), CleanAction::Full);
+    }
+
+    #[test]
+    fn cache_purge_requires_both_thresholds_and_cooldown() {
+        let mut cfg = base_cfg();
+        cfg.cache_purge_enabled = true;
+        cfg.cache_min_mb = 1024;
+        cfg.free_max_mb = 4096;
+        let total = 16 * 1024 * MIB;
+        let make = |cached_mb: u64, free_mb: u64| Metrics {
+            total_phys: total,
+            avail_phys: free_mb * MIB,
+            commit_total: total,
+            commit_used: 0,
+            ws_total: 0,
+            cached_bytes: cached_mb * MIB,
+        };
+        let mut st = SchedulerState::new(0);
+
+        // Only cache condition met -> no purge.
+        assert_eq!(evaluate(&cfg, &make(2000, 4096), 10, &st, false, true), CleanAction::None);
+        // Only free condition met -> no purge.
+        assert_eq!(evaluate(&cfg, &make(1023, 1000), 10, &st, false, true), CleanAction::None);
+        // Both met -> purge, even when no clean targets are enabled.
+        assert_eq!(evaluate(&cfg, &make(1024, 4095), 10, &st, false, false), CleanAction::CachePurge);
+        st.on_cache_purge(10);
+        assert_eq!(evaluate(&cfg, &make(2000, 1000), 69, &st, false, true), CleanAction::None);
+        assert_eq!(evaluate(&cfg, &make(2000, 1000), 70, &st, false, true), CleanAction::CachePurge);
+    }
+
+    #[test]
+    fn cache_purge_takes_priority_over_full_clean() {
+        let mut cfg = base_cfg();
+        cfg.cache_purge_enabled = true;
+        cfg.cache_min_mb = 1024;
+        cfg.free_max_mb = 4096;
+        cfg.physical_percent_enabled = true;
+        cfg.physical_percent = 30;
+        let total = 16 * 1024 * MIB;
+        let m = Metrics {
+            total_phys: total,
+            avail_phys: 1000 * MIB,
+            commit_total: total,
+            commit_used: 0,
+            ws_total: 0,
+            cached_bytes: 2048 * MIB,
+        };
+        let st = SchedulerState::new(0);
+        assert_eq!(evaluate(&cfg, &m, 10, &st, false, true), CleanAction::CachePurge);
+    }
+
+    #[test]
+    fn fullscreen_skips_all_automatic_cleaning_unless_disabled() {
+        let mut cfg = base_cfg();
+        cfg.cache_purge_enabled = true;
+        cfg.cache_min_mb = 1024;
+        cfg.free_max_mb = 4096;
+        cfg.physical_percent_enabled = true;
+        cfg.physical_percent = 30;
+        cfg.interval_enabled = true;
+        cfg.interval_minutes = 5;
+        let total = 16 * 1024 * MIB;
+        let m = Metrics {
+            total_phys: total,
+            avail_phys: 1000 * MIB,
+            commit_total: total,
+            commit_used: 0,
+            ws_total: 0,
+            cached_bytes: 2048 * MIB,
+        };
+        let st = SchedulerState::new(0);
+        assert_eq!(evaluate(&cfg, &m, 10_000, &st, true, true), CleanAction::None);
+
+        cfg.skip_fullscreen = false;
+        assert_eq!(evaluate(&cfg, &m, 10_000, &st, true, true), CleanAction::CachePurge);
+    }
+
+    #[test]
+    fn no_targets_disables_full_clean_but_not_cache_purge() {
+        let mut cfg = base_cfg();
+        cfg.physical_percent_enabled = true;
+        cfg.physical_percent = 30;
+        cfg.interval_enabled = true;
+        cfg.interval_minutes = 5;
+        let total = 16 * 1024 * MIB;
+        let m = Metrics {
+            total_phys: total,
+            avail_phys: 1000 * MIB,
+            commit_total: total,
+            commit_used: 0,
+            ws_total: 0,
+            cached_bytes: 0,
+        };
+        let st = SchedulerState::new(0);
+        assert_eq!(evaluate(&cfg, &m, 10_000, &st, false, false), CleanAction::None);
+    }
+
+    #[test]
+    fn fullscreen_geometry_helpers() {
+        assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
+        assert!(rect_covers_monitor((-10, -10, 1930, 1090), (0, 0, 1920, 1080)));
+        assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
+        assert!(is_ignored_shell_class("Progman"));
+        assert!(is_ignored_shell_class("Shell_TrayWnd"));
+        assert!(!is_ignored_shell_class("UnityWndClass"));
+    }
+}
