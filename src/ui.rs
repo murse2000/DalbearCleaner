@@ -173,6 +173,7 @@ pub struct Ui {
     last_report: HWND,
     tray_hint: HWND,
     footer_hint: HWND,
+    pause_label: HWND,
 
     grp_auto: HWND,
     grp_targets: HWND,
@@ -272,6 +273,11 @@ pub fn format_last_report(manual: bool, time: &str, report: &CleanReport) -> Str
     } else {
         format!("{prefix}: {time} · {freed}")
     }
+}
+
+/// Completion balloon text for a manual clean, including failed targets.
+pub fn manual_clean_balloon_text(_report: &CleanReport) -> String {
+    todo!()
 }
 
 pub fn tray_hint_text(clean_on_tray_click: bool) -> &'static str {
@@ -525,6 +531,7 @@ pub fn create(parent: HWND) -> Ui {
             SS_CENTER,
             hinst,
         ),
+        pause_label: make_label(parent, "", SS_CENTER, hinst),
 
         grp_auto: make_group(parent, "자동 정리", hinst),
         grp_targets: make_group(parent, "정리 항목", hinst),
@@ -610,6 +617,7 @@ impl Ui {
             set_font(self.last_report, self.fonts.body);
             set_font(self.tray_hint, self.fonts.small);
             set_font(self.footer_hint, self.fonts.small);
+            set_font(self.pause_label, self.fonts.small);
 
             for group in [self.grp_auto, self.grp_targets, self.grp_general] {
                 set_font(group, self.fonts.group);
@@ -780,6 +788,17 @@ impl Ui {
         set_text(self.tray_hint, tray_hint_text(clean_on_tray_click));
     }
 
+    pub fn set_auto_paused(&self, paused: bool) {
+        set_text(
+            self.pause_label,
+            if paused {
+                "자동 정리 일시 중지됨"
+            } else {
+                ""
+            },
+        );
+    }
+
     pub fn update_update_state(&self, state: &UpdateState) {
         let (caption, enabled) = state.primary_button();
         set_text(self.btn_update, &caption);
@@ -832,6 +851,7 @@ impl Ui {
             self.last_report,
             self.tray_hint,
             self.footer_hint,
+            self.pause_label,
         ];
         let history_controls = [
             self.history_summary,
@@ -920,6 +940,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.last_report, 24, 446, 432, 22, dpi);
     place_rect(ui.tray_hint, 24, 488, 432, 20, dpi);
     place_rect(ui.footer_hint, 24, 514, 432, 18, dpi);
+    place_rect(ui.pause_label, 24, 540, 432, 20, dpi);
 
     // History page.
     place_rect(ui.history_summary, 24, 64, 432, 22, dpi);
@@ -1381,6 +1402,29 @@ mod tests {
             ws_total: 4 * 1024 * MIB,
             cached_bytes: 8 * 1024 * MIB,
         }
+    }
+
+    #[test]
+    fn manual_clean_balloon_lists_failed_targets() {
+        let ok = CleanReport {
+            kind: CleanKind::Full,
+            freed_bytes: 128 * MIB,
+            duration_ms: 1,
+            succeeded: vec!["워킹 셋"],
+            failed: vec![],
+        };
+        assert_eq!(
+            manual_clean_balloon_text(&ok),
+            "메모리 정리 완료 · 128 MB 확보"
+        );
+        let partial = CleanReport {
+            failed: vec!["파일 캐시", "레지스트리 캐시"],
+            ..ok
+        };
+        assert_eq!(
+            manual_clean_balloon_text(&partial),
+            "메모리 정리 완료 · 128 MB 확보\n일부 항목 실패: 파일 캐시, 레지스트리 캐시"
+        );
     }
 
     #[test]

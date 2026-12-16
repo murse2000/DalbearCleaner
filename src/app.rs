@@ -248,11 +248,12 @@ impl Shared {
 
     /// Toggle the session-only auto clean pause and return the new state.
     pub fn toggle_auto_pause(&self) -> bool {
-        todo!()
+        let was_paused = self.auto_clean_paused.fetch_xor(true, Ordering::SeqCst);
+        !was_paused
     }
 
     pub fn is_auto_paused(&self) -> bool {
-        todo!()
+        self.auto_clean_paused.load(Ordering::SeqCst)
     }
 }
 
@@ -419,7 +420,10 @@ impl App {
         self.taskbar_created_msg = unsafe { RegisterWindowMessageW(TASKBAR_CREATED_MESSAGE) };
 
         self.tray = Tray::new(self.hwnd);
-        let initial_tip = tray::format_tooltip(&self.shared.current_metrics());
+        let initial_tip = tray::format_tooltip_with_pause(
+            &self.shared.current_metrics(),
+            self.shared.is_auto_paused(),
+        );
         if !self.tray.add(WM_APP_TRAY, &initial_tip) {
             log::warn("트레이 아이콘 등록 실패, 재시도 예약");
             self.schedule_tray_retry();
@@ -545,6 +549,21 @@ impl App {
             version: update.version.clone(),
         });
         spawn_install_update(self.shared.clone(), update);
+    }
+
+    pub fn toggle_auto_pause(&mut self) {
+        let paused = self.shared.toggle_auto_pause();
+        self.ui.set_auto_paused(paused);
+        if !self.is_cleaning() {
+            let metrics = self.shared.current_metrics();
+            self.tray
+                .set_tip(&tray::format_tooltip_with_pause(&metrics, paused));
+        }
+        log::info(if paused {
+            "자동 정리 일시 중지"
+        } else {
+            "자동 정리 재개"
+        });
     }
 
     pub fn set_autostart(&mut self, want: bool) {
@@ -965,7 +984,10 @@ impl App {
         let metrics = self.shared.current_metrics();
         self.ui.update_metrics(&metrics);
         if !self.cleaning {
-            self.tray.set_tip(&tray::format_tooltip(&metrics));
+            self.tray.set_tip(&tray::format_tooltip_with_pause(
+                &metrics,
+                self.shared.is_auto_paused(),
+            ));
         }
     }
 
@@ -1000,7 +1022,10 @@ impl App {
         self.ui.update_cleaning(false);
         self.ui.apply_enabled(&cfg, false);
         let metrics = self.shared.current_metrics();
-        self.tray.set_state(false, &tray::format_tooltip(&metrics));
+        self.tray.set_state(
+            false,
+            &tray::format_tooltip_with_pause(&metrics, self.shared.is_auto_paused()),
+        );
 
         if self.pending_exit {
             self.exit_app();
@@ -1103,7 +1128,10 @@ impl App {
         let tip = if cleaning {
             tray::cleaning_tooltip()
         } else {
-            tray::format_tooltip(&self.shared.current_metrics())
+            tray::format_tooltip_with_pause(
+                &self.shared.current_metrics(),
+                self.shared.is_auto_paused(),
+            )
         };
         (tip, cleaning)
     }
@@ -1230,7 +1258,7 @@ fn engine_loop(shared: Arc<Shared>) {
                 || cfg.auto_clean.working_set_percent_enabled
                 || cfg.auto_clean.interval_enabled
                 || cfg.auto_clean.cache_purge_enabled;
-            if auto_relevant {
+            if !shared.is_auto_paused() && auto_relevant {
                 let fullscreen =
                     cfg.auto_clean.skip_fullscreen && scheduler::is_fullscreen_foreground();
                 let action = scheduler::evaluate(

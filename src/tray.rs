@@ -37,6 +37,15 @@ pub fn cleaning_tooltip() -> String {
     format!("DalbearCleaner\n{CLEANING_TIP_TEXT}")
 }
 
+/// Hover tooltip with an extra status line while auto clean is paused.
+pub fn format_tooltip_with_pause(m: &Metrics, paused: bool) -> String {
+    let mut tip = format_tooltip(m);
+    if paused {
+        tip.push_str("\n자동 정리 일시 중지됨");
+    }
+    tip
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     Open = 1,
@@ -45,6 +54,7 @@ pub enum TrayCommand {
     CheckUpdate = 4,
     ToggleAutostart = 5,
     Exit = 6,
+    ToggleAutoPause = 7,
 }
 
 impl TrayCommand {
@@ -56,6 +66,7 @@ impl TrayCommand {
             4 => Some(Self::CheckUpdate),
             5 => Some(Self::ToggleAutostart),
             6 => Some(Self::Exit),
+            7 => Some(Self::ToggleAutoPause),
             _ => None,
         }
     }
@@ -266,6 +277,18 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             TrayCommand::CleanNow as usize,
             w!("지금 정리"),
         );
+        let pause_flags = if app.shared.is_auto_paused() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let _ = AppendMenuW(
+            menu,
+            pause_flags,
+            TrayCommand::ToggleAutoPause as usize,
+            w!("자동 정리 일시 중지"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         if let Some(label) = app.update_state.menu_install_label() {
             let label_w = wide(&label);
             let _ = AppendMenuW(
@@ -338,6 +361,7 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
         match TrayCommand::from_id(chosen.0 as u32) {
             Some(TrayCommand::Open) => app.show_window(),
             Some(TrayCommand::CleanNow) => app.request_clean(),
+            Some(TrayCommand::ToggleAutoPause) => app.toggle_auto_pause(),
             Some(TrayCommand::InstallUpdate) => app.confirm_install_update(),
             Some(TrayCommand::CheckUpdate) => app.request_update_check_manual(),
             Some(TrayCommand::ToggleAutostart) => {
@@ -401,6 +425,17 @@ mod tests {
         assert!(tip.contains("실제 100.0%"));
         assert!(tip.contains("가상 100.0%"));
         assert!(tip.contains("워킹 셋 100.0%"));
+    }
+
+    #[test]
+    fn paused_tooltip_appends_status_and_stays_within_limit() {
+        let m = sample();
+        let normal = format_tooltip(&m);
+        assert_eq!(format_tooltip_with_pause(&m, false), normal);
+        let paused = format_tooltip_with_pause(&m, true);
+        assert!(paused.starts_with(&normal));
+        assert!(paused.ends_with("\n자동 정리 일시 중지됨"));
+        assert!(paused.encode_utf16().count() < 128);
     }
 
     #[test]
