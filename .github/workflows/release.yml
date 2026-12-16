@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          Copy-Item -Path "target/release/DalbearCleaner.exe" -Destination "DalbearCleaner.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 "DalbearCleaner.exe").Hash.ToLowerInvariant()
+          "$hash  DalbearCleaner.exe" | Set-Content -Encoding ascii "DalbearCleaner.exe.sha256"
+          Get-Content "DalbearCleaner.exe.sha256"
+          Get-Item "DalbearCleaner.exe" | Select-Object Name, Length
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create "$tag" `
+            "DalbearCleaner.exe" `
+            "DalbearCleaner.exe.sha256" `
+            --title "DalbearCleaner $tag" `
+            --generate-notes

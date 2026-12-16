@@ -1,9 +1,12 @@
+pub mod app;
 pub mod autostart;
 pub mod cleaner;
 pub mod config;
 pub mod log;
 pub mod memory;
 pub mod scheduler;
+pub mod tray;
+pub mod ui;
 pub mod updater;
 pub mod util;
 pub mod winhttp;

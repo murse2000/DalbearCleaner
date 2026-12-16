@@ -1,0 +1,1337 @@
+//! Application state, engine thread, update orchestration and main window proc.
+
+use crate::cleaner::{self, CleanKind, CleanReport};
+use crate::config::{self, Config};
+use crate::log;
+use crate::memory::{Metrics, Sampler};
+use crate::scheduler::{self, CleanAction, SchedulerState};
+use crate::tray::{self, Tray};
+use crate::ui::{self, Page, Ui};
+use crate::updater::{self, AvailableUpdate, UpdateState};
+use crate::util::{format_freed_phrase, local_time_hms, wide};
+use semver::Version;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    FillRect, HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_BUTTON};
+use windows::Win32::UI::Shell::{NIIF_ERROR, NIIF_INFO, NOTIFY_ICON_INFOTIP_FLAGS};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BN_CLICKED, CBN_SELCHANGE, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
+    IDC_ARROW, IDYES, KillTimer, LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_YESNO, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_NCCREATE, WM_QUERYENDSESSION, WM_SIZE, WM_TIMER,
+    WNDCLASS_STYLES, WNDCLASSEXW,
+};
+use windows::core::{PCWSTR, w};
+
+const WM_APP: u32 = 0x8000;
+pub const WM_APP_TRAY: u32 = WM_APP + 1;
+pub const WM_APP_METRICS: u32 = WM_APP + 2;
+pub const WM_APP_CLEAN_START: u32 = WM_APP + 3;
+pub const WM_APP_CLEAN_DONE: u32 = WM_APP + 4;
+pub const WM_APP_UPDATE: u32 = WM_APP + 5;
+pub const WM_APP_UPDATE_EXIT: u32 = WM_APP + 6;
+
+const TIMER_INSTALLED_NOTIFY: usize = 1;
+const SHOW_WINDOW_MESSAGE: windows::core::PCWSTR = w!("DalbearCleaner.ShowWindow");
+const TASKBAR_CREATED_MESSAGE: windows::core::PCWSTR = w!("TaskbarCreated");
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppArgs {
+    pub autostart: bool,
+    pub updated_from: Option<String>,
+}
+
+impl AppArgs {
+    /// Parse command-line arguments (including the executable name at index 0).
+    pub fn parse(args: &[String]) -> Self {
+        let mut out = Self::default();
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--autostart" => out.autostart = true,
+                "--updated" if i + 1 < args.len() => {
+                    out.updated_from = Some(args[i + 1].clone());
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+pub fn restored_defaults(run_at_startup: bool) -> Config {
+    let mut cfg = Config::default();
+    cfg.general.run_at_startup = run_at_startup;
+    cfg.normalize();
+    cfg
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CleanRequest {
+    pub kind: CleanKind,
+    pub manual: bool,
+}
+
+pub struct Shared {
+    pub config: Mutex<Config>,
+    pub metrics: Mutex<Metrics>,
+    pub last_report: Mutex<Option<CleanReport>>,
+    pub update_state: Mutex<UpdateState>,
+    pub manual_clean: AtomicBool,
+    pub cleaning: AtomicBool,
+    pub shutdown: AtomicBool,
+    pub hwnd: AtomicIsize,
+    pub update_check_requested: AtomicBool,
+    pub update_busy: AtomicBool,
+    clean_request: Mutex<Option<CleanRequest>>,
+    clean_cv: Condvar,
+}
+
+impl Shared {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config: Mutex::new(config),
+            metrics: Mutex::new(Metrics::default()),
+            last_report: Mutex::new(None),
+            update_state: Mutex::new(UpdateState::Idle),
+            manual_clean: AtomicBool::new(false),
+            cleaning: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            hwnd: AtomicIsize::new(0),
+            update_check_requested: AtomicBool::new(false),
+            update_busy: AtomicBool::new(false),
+            clean_request: Mutex::new(None),
+            clean_cv: Condvar::new(),
+        }
+    }
+
+    /// Queue a manual full clean. Returns false when one is already queued/running.
+    pub fn request_manual_clean(&self) -> bool {
+        let mut pending = self.clean_request.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_some() || self.cleaning.load(Ordering::SeqCst) {
+            return false;
+        }
+        *pending = Some(CleanRequest {
+            kind: CleanKind::Full,
+            manual: true,
+        });
+        self.clean_cv.notify_one();
+        true
+    }
+
+    pub fn take_clean_request(&self) -> Option<CleanRequest> {
+        self.clean_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Wake the engine thread from its timed wait.
+    pub fn wake(&self) {
+        self.clean_cv.notify_all();
+    }
+
+    pub fn current_metrics(&self) -> Metrics {
+        *self.metrics.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn hwnd(&self) -> Option<HWND> {
+        let raw = self.hwnd.load(Ordering::SeqCst);
+        if raw == 0 {
+            None
+        } else {
+            Some(HWND(raw as *mut c_void))
+        }
+    }
+}
+
+pub struct App {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) hwnd: HWND,
+    pub(crate) tray: Tray,
+    pub(crate) ui: Ui,
+    cleaning: bool,
+    pending_exit: bool,
+    pub(crate) update_state: UpdateState,
+    notified_update: Option<Version>,
+    updated_from: Option<String>,
+    autostart_arg: bool,
+    show_request_msg: u32,
+    taskbar_created_msg: u32,
+}
+
+impl App {
+    fn new(config: Config, args: AppArgs) -> Self {
+        Self {
+            shared: Arc::new(Shared::new(config)),
+            hwnd: HWND::default(),
+            tray: Tray::default(),
+            ui: Ui::default(),
+            cleaning: false,
+            pending_exit: false,
+            update_state: UpdateState::Idle,
+            notified_update: None,
+            updated_from: args.updated_from,
+            autostart_arg: args.autostart,
+            show_request_msg: 0,
+            taskbar_created_msg: 0,
+        }
+    }
+
+    fn on_create(&mut self) -> LRESULT {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                self.hwnd,
+                w!("DalbearCleaner"),
+            );
+        }
+        if self.autostart_arg {
+            log::info("자동 시작(--autostart)으로 실행됨");
+        }
+
+        self.show_request_msg = unsafe { RegisterWindowMessageW(SHOW_WINDOW_MESSAGE) };
+        self.taskbar_created_msg = unsafe { RegisterWindowMessageW(TASKBAR_CREATED_MESSAGE) };
+
+        self.tray = Tray::new(self.hwnd);
+        let initial_tip = tray::format_tooltip(&self.shared.current_metrics());
+        self.tray.add(WM_APP_TRAY, &initial_tip);
+
+        self.ui = ui::create(self.hwnd);
+        let cfg = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.ui.apply_config(&cfg);
+        self.ui.update_update_state(&UpdateState::Idle);
+        self.ui.set_tray_hint(cfg.general.clean_on_tray_click);
+
+        let dpi = ui::get_dpi(self.hwnd);
+        ui::layout(&mut self.ui, dpi);
+        ui::resize_main_window(self.hwnd, dpi);
+        self.ui.set_page(Page::Home);
+        self.ui.update_cleaning(false);
+        self.ui.apply_enabled(&cfg, false);
+        let initial = self.shared.current_metrics();
+        self.ui.update_metrics(&initial);
+        self.ui.set_last_report("아직 정리 기록이 없습니다");
+
+        if self.updated_from.is_some() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_INSTALLED_NOTIFY, 800, None);
+            }
+        }
+
+        spawn_engine(self.shared.clone());
+        LRESULT(0)
+    }
+
+    pub fn show_window(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn on_tray_left_click(&mut self) {
+        let cfg = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if cfg.general.clean_on_tray_click && cfg.targets.any_enabled() {
+            self.request_clean();
+        } else {
+            self.show_window();
+        }
+    }
+
+    pub fn on_balloon_click(&mut self) {
+        let state = self
+            .shared
+            .update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if matches!(state, UpdateState::Available(_)) {
+            self.update_state = state;
+            self.confirm_install_update();
+        }
+    }
+
+    pub fn request_clean(&mut self) {
+        let cfg = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !cfg.targets.any_enabled() {
+            return;
+        }
+        let _ = self.shared.request_manual_clean();
+    }
+
+    pub fn request_update_check_manual(&mut self) {
+        if self
+            .shared
+            .update_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        self.set_update_state(UpdateState::Checking);
+        self.shared
+            .update_check_requested
+            .store(true, Ordering::SeqCst);
+        self.shared.wake();
+    }
+
+    pub fn confirm_install_update(&mut self) {
+        let UpdateState::Available(update) = self.update_state.clone() else {
+            return;
+        };
+        if self.shared.update_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let text = format!(
+            "DalbearCleaner v{} 버전으로 업데이트하시겠습니까?\n\n다운로드하고 확인한 뒤 프로그램을 다시 시작합니다.",
+            update.version
+        );
+        if !confirm(self.hwnd, &text, "DalbearCleaner 업데이트") {
+            self.shared.update_busy.store(false, Ordering::SeqCst);
+            return;
+        }
+        self.set_update_state(UpdateState::Downloading {
+            version: update.version.clone(),
+        });
+        spawn_install_update(self.shared.clone(), update);
+    }
+
+    pub fn set_autostart(&mut self, want: bool) {
+        match crate::autostart::set_enabled(want) {
+            Ok(()) => {
+                {
+                    let mut cfg = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                    cfg.general.run_at_startup = want;
+                    if let Err(err) = config::save(&cfg) {
+                        log::warn(&format!("설정 저장 실패: {err}"));
+                    }
+                }
+                ui::set_check(self.ui.chk_autostart, want);
+                log::info(&format!(
+                    "Windows 시작 시 실행 {}",
+                    if want { "설정" } else { "해제" }
+                ));
+            }
+            Err(err) => {
+                log::error(&format!("자동 시작 설정 실패: {err}"));
+                let current = self
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .general
+                    .run_at_startup;
+                ui::set_check(self.ui.chk_autostart, current);
+                self.balloon("Windows 시작 시 실행 설정 실패", &err, NIIF_ERROR);
+            }
+        }
+    }
+
+    pub fn request_exit(&mut self) {
+        if self.pending_exit {
+            return;
+        }
+        let cleaning = self.shared.cleaning.load(Ordering::SeqCst) || self.cleaning;
+        let text = if cleaning {
+            "메모리 정리가 진행 중입니다.\n정리가 끝난 후 종료합니다.\n\n종료하시겠습니까?"
+        } else {
+            "DalbearCleaner를 종료하시겠습니까?\n\n종료하면 자동 정리와 트레이 아이콘이 중지됩니다."
+        };
+        if !confirm(self.hwnd, text, "DalbearCleaner 종료") {
+            return;
+        }
+        if cleaning {
+            self.pending_exit = true;
+            self.shared.shutdown.store(true, Ordering::SeqCst);
+            log::info("정리 완료 후 종료 대기");
+        } else {
+            self.exit_app();
+        }
+    }
+
+    fn exit_app(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        self.shared.wake();
+        self.tray.remove();
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    fn balloon(&mut self, title: &str, text: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
+        self.tray.balloon(title, text, flags);
+    }
+
+    fn set_update_state(&mut self, state: UpdateState) {
+        *self
+            .shared
+            .update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = state.clone();
+        self.update_state = state.clone();
+        self.ui.update_update_state(&state);
+        let cfg = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.ui.apply_enabled(&cfg, self.cleaning);
+    }
+
+    fn update_config(&mut self, change: impl FnOnce(&mut Config)) {
+        let cfg = {
+            let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            change(&mut guard);
+            guard.clone()
+        };
+        if let Err(err) = config::save(&cfg) {
+            log::warn(&format!("설정 저장 실패: {err}"));
+        }
+        self.ui.apply_enabled(&cfg, self.cleaning);
+        self.ui.set_tray_hint(cfg.general.clean_on_tray_click);
+    }
+
+    fn restore_defaults(&mut self) {
+        let text = "자동 정리, 정리 항목, 일반 설정을 기본값으로 되돌리시겠습니까?\nWindows 시작 시 실행 설정은 유지됩니다.";
+        if !confirm(self.hwnd, text, "기본값으로") {
+            return;
+        }
+        let cfg = {
+            let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            let run_at_startup = guard.general.run_at_startup;
+            *guard = restored_defaults(run_at_startup);
+            guard.clone()
+        };
+        if let Err(err) = config::save(&cfg) {
+            log::warn(&format!("설정 저장 실패: {err}"));
+        }
+        self.ui.apply_config(&cfg);
+        self.ui.apply_enabled(&cfg, self.cleaning);
+        self.ui.set_tray_hint(cfg.general.clean_on_tray_click);
+    }
+
+    fn on_command(&mut self, wparam: WPARAM, _lparam: LPARAM) {
+        let id = wparam.0 & 0xFFFF;
+        let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+
+        match id {
+            ui::ID_NAV_HOME => {
+                if code == BN_CLICKED {
+                    self.ui.set_page(Page::Home);
+                }
+            }
+            ui::ID_NAV_SETTINGS => {
+                if code == BN_CLICKED {
+                    self.ui.set_page(Page::Settings);
+                }
+            }
+            ui::ID_BTN_CLEAN => {
+                if code == BN_CLICKED {
+                    self.request_clean();
+                }
+            }
+            ui::ID_CHK_PHYSICAL => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_physical);
+                    self.update_config(|c| c.auto_clean.physical_percent_enabled = v);
+                }
+            }
+            ui::ID_CHK_PAGEFILE => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_pagefile);
+                    self.update_config(|c| c.auto_clean.pagefile_percent_enabled = v);
+                }
+            }
+            ui::ID_CHK_WORKING_SET => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_working_set);
+                    self.update_config(|c| c.auto_clean.working_set_percent_enabled = v);
+                }
+            }
+            ui::ID_CHK_INTERVAL => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_interval);
+                    self.update_config(|c| c.auto_clean.interval_enabled = v);
+                }
+            }
+            ui::ID_CHK_CACHE_PURGE => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_cache_purge);
+                    self.update_config(|c| c.auto_clean.cache_purge_enabled = v);
+                }
+            }
+            ui::ID_CHK_FULLSCREEN => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_fullscreen);
+                    self.update_config(|c| c.auto_clean.skip_fullscreen = v);
+                }
+            }
+            ui::ID_CMB_PHYSICAL => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_physical_percent()
+                {
+                    self.update_config(|c| c.auto_clean.physical_percent = v);
+                }
+            }
+            ui::ID_CMB_PAGEFILE => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_pagefile_percent()
+                {
+                    self.update_config(|c| c.auto_clean.pagefile_percent = v);
+                }
+            }
+            ui::ID_CMB_WORKING_SET => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_working_set_percent()
+                {
+                    self.update_config(|c| c.auto_clean.working_set_percent = v);
+                }
+            }
+            ui::ID_CMB_INTERVAL => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_interval_minutes()
+                {
+                    self.update_config(|c| c.auto_clean.interval_minutes = v);
+                }
+            }
+            ui::ID_CMB_CACHE_MIN => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_cache_min_mb()
+                {
+                    self.update_config(|c| c.auto_clean.cache_min_mb = v);
+                }
+            }
+            ui::ID_CMB_FREE_MAX => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_free_max_mb()
+                {
+                    self.update_config(|c| c.auto_clean.free_max_mb = v);
+                }
+            }
+            ui::ID_CHK_FILE_CACHE => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_file_cache);
+                    self.update_config(|c| c.targets.file_cache = v);
+                }
+            }
+            ui::ID_CHK_WS_TARGET => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_ws_target);
+                    self.update_config(|c| c.targets.working_set = v);
+                }
+            }
+            ui::ID_CHK_STANDBY_LOW => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_standby_low);
+                    self.update_config(|c| c.targets.standby_low_priority = v);
+                }
+            }
+            ui::ID_CHK_REGISTRY => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_registry);
+                    self.update_config(|c| c.targets.registry_cache = v);
+                }
+            }
+            ui::ID_CHK_COMBINE => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_combine);
+                    self.update_config(|c| c.targets.combine_memory = v);
+                }
+            }
+            ui::ID_CHK_STANDBY_LIST => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_standby_list);
+                    self.update_config(|c| c.targets.standby_list = v);
+                }
+            }
+            ui::ID_CHK_MODIFIED => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_modified);
+                    self.update_config(|c| c.targets.modified_page_list = v);
+                }
+            }
+            ui::ID_CHK_TRAY_CLICK => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_tray_click);
+                    self.update_config(|c| c.general.clean_on_tray_click = v);
+                }
+            }
+            ui::ID_CHK_AUTOSTART => {
+                if code == BN_CLICKED {
+                    let want = ui::is_checked(self.ui.chk_autostart);
+                    self.set_autostart(want);
+                }
+            }
+            ui::ID_CHK_AUTO_UPDATE => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_auto_update);
+                    self.update_config(|c| c.general.auto_check_updates = v);
+                }
+            }
+            ui::ID_BTN_UPDATE => {
+                if code == BN_CLICKED {
+                    let available = matches!(&self.update_state, UpdateState::Available(_));
+                    if available {
+                        self.confirm_install_update();
+                    } else {
+                        self.request_update_check_manual();
+                    }
+                }
+            }
+            ui::ID_BTN_DEFAULTS if code == BN_CLICKED => {
+                self.restore_defaults();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_metrics(&mut self) {
+        let metrics = self.shared.current_metrics();
+        self.ui.update_metrics(&metrics);
+        if !self.cleaning {
+            self.tray.set_tip(&tray::format_tooltip(&metrics));
+        }
+    }
+
+    fn on_clean_start(&mut self, _manual: bool) {
+        self.cleaning = true;
+        self.ui.update_cleaning(true);
+        let cfg = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.ui.apply_enabled(&cfg, true);
+        self.tray.set_state(true, &tray::cleaning_tooltip());
+    }
+
+    fn on_clean_done(&mut self, _manual: bool) {
+        self.cleaning = false;
+        let report = self
+            .shared
+            .last_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let is_manual = self.shared.manual_clean.load(Ordering::SeqCst);
+        let cfg = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.ui.update_cleaning(false);
+        self.ui.apply_enabled(&cfg, false);
+        let metrics = self.shared.current_metrics();
+        self.tray.set_state(false, &tray::format_tooltip(&metrics));
+
+        if self.pending_exit {
+            self.exit_app();
+            return;
+        }
+
+        if let Some(report) = report {
+            let time = local_time_hms();
+            let label = ui::format_last_report(is_manual, &time, &report);
+            self.ui.set_last_report(&label);
+            if is_manual {
+                let text = format!(
+                    "메모리 정리 완료 · {}",
+                    format_freed_phrase(report.freed_bytes)
+                );
+                self.balloon("DalbearCleaner", &text, NIIF_INFO);
+            }
+        }
+    }
+
+    fn on_update_message(&mut self, kind: u32) {
+        let state = self
+            .shared
+            .update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.update_state = state.clone();
+        self.ui.update_update_state(&state);
+        let cfg = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.ui.apply_enabled(&cfg, self.cleaning);
+
+        match kind {
+            1 => {
+                if let UpdateState::Available(update) = &state
+                    && self.notified_update.as_ref() != Some(&update.version)
+                {
+                    self.notified_update = Some(update.version.clone());
+                    let text = format!(
+                        "새 버전 v{}을(를) 사용할 수 있습니다. 클릭하여 설치하세요.",
+                        update.version
+                    );
+                    self.balloon("DalbearCleaner 업데이트", &text, NIIF_INFO);
+                }
+            }
+            2 => {
+                if let UpdateState::Failed { message } = &state {
+                    let message = message.clone();
+                    self.balloon("업데이트 실패", &message, NIIF_ERROR);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_timer(&mut self, id: usize) {
+        if id == TIMER_INSTALLED_NOTIFY {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_INSTALLED_NOTIFY);
+            }
+            if let Some(old) = self.updated_from.clone() {
+                let text = if old.is_empty() {
+                    format!(
+                        "DalbearCleaner v{}로 업데이트되었습니다.",
+                        updater::current_version()
+                    )
+                } else {
+                    format!(
+                        "DalbearCleaner v{}로 업데이트되었습니다. (이전 v{})",
+                        updater::current_version(),
+                        old
+                    )
+                };
+                self.balloon("업데이트 완료", &text, NIIF_INFO);
+            }
+        }
+    }
+
+    fn readd_tray(&mut self) {
+        let cleaning = self.cleaning || self.shared.cleaning.load(Ordering::SeqCst);
+        let tip = if cleaning {
+            tray::cleaning_tooltip()
+        } else {
+            tray::format_tooltip(&self.shared.current_metrics())
+        };
+        self.tray.readd(WM_APP_TRAY, &tip, cleaning);
+    }
+}
+
+fn confirm(hwnd: HWND, text: &str, title: &str) -> bool {
+    let text_w = wide(text);
+    let title_w = wide(title);
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    }
+}
+
+fn post_to_ui(shared: &Shared, msg: u32, wparam: usize, lparam: isize) {
+    if let Some(hwnd) = shared.hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam));
+        }
+    }
+}
+
+fn spawn_engine(shared: Arc<Shared>) {
+    let _ = thread::Builder::new()
+        .name("dalbear-engine".into())
+        .spawn(move || engine_loop(shared));
+}
+
+fn engine_loop(shared: Arc<Shared>) {
+    let start = Instant::now();
+    let mut sampler = Sampler::new();
+    let _ = sampler.sample(); // prime PDH counters
+    let mut sched = SchedulerState::new(0);
+    let mut next_tick = Instant::now();
+    let mut last_auto_check: Option<u64> = None;
+
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if let Some(req) = shared.take_clean_request() {
+            run_clean(&shared, &mut sched, &start, req.kind, req.manual);
+            next_tick = Instant::now();
+            continue;
+        }
+
+        if shared.update_check_requested.swap(false, Ordering::SeqCst)
+            && shared
+                .update_busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            spawn_update_check(shared.clone(), true);
+        }
+
+        if Instant::now() >= next_tick {
+            next_tick = Instant::now() + Duration::from_secs(1);
+            let metrics = sampler.sample();
+            *shared.metrics.lock().unwrap_or_else(|e| e.into_inner()) = metrics;
+            post_to_ui(&shared, WM_APP_METRICS, 0, 0);
+
+            let cfg = shared
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let now_secs = start.elapsed().as_secs();
+
+            let auto_relevant = cfg.auto_clean.physical_percent_enabled
+                || cfg.auto_clean.pagefile_percent_enabled
+                || cfg.auto_clean.working_set_percent_enabled
+                || cfg.auto_clean.interval_enabled
+                || cfg.auto_clean.cache_purge_enabled;
+            if auto_relevant {
+                let fullscreen =
+                    cfg.auto_clean.skip_fullscreen && scheduler::is_fullscreen_foreground();
+                let action = scheduler::evaluate(
+                    &cfg.auto_clean,
+                    &metrics,
+                    now_secs,
+                    &sched,
+                    fullscreen,
+                    cfg.targets.any_enabled(),
+                );
+                let run = match action {
+                    CleanAction::Full => Some((CleanKind::Full, false)),
+                    CleanAction::CachePurge => Some((CleanKind::CachePurge, false)),
+                    CleanAction::None => None,
+                };
+                if let Some((kind, manual)) = run {
+                    run_clean(&shared, &mut sched, &start, kind, manual);
+                    next_tick = Instant::now();
+                    continue;
+                }
+            }
+
+            if cfg.general.auto_check_updates {
+                let due = match last_auto_check {
+                    None => now_secs >= 3,
+                    Some(t) => now_secs.saturating_sub(t) >= updater::UPDATE_RECHECK_SECS,
+                };
+                if due
+                    && shared
+                        .update_busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    last_auto_check = Some(now_secs);
+                    spawn_update_check(shared.clone(), false);
+                }
+            }
+        }
+
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let pending = shared
+            .clean_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.is_some() || shared.update_check_requested.load(Ordering::SeqCst) {
+            drop(pending);
+            continue;
+        }
+        let wait = next_tick.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            drop(pending);
+            continue;
+        }
+        let guard = match shared.clean_cv.wait_timeout(pending, wait) {
+            Ok((guard, _)) => guard,
+            Err(err) => err.into_inner().0,
+        };
+        drop(guard);
+    }
+}
+
+fn run_clean(
+    shared: &Shared,
+    sched: &mut SchedulerState,
+    start: &Instant,
+    kind: CleanKind,
+    manual: bool,
+) {
+    let targets = shared
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .targets
+        .clone();
+    shared.cleaning.store(true, Ordering::SeqCst);
+    post_to_ui(shared, WM_APP_CLEAN_START, usize::from(manual), 0);
+
+    let report = match kind {
+        CleanKind::Full => cleaner::run_full(&targets),
+        CleanKind::CachePurge => cleaner::run_cache_purge(),
+    };
+
+    let now = start.elapsed().as_secs();
+    match kind {
+        CleanKind::Full => {
+            if manual {
+                sched.on_manual_clean(now);
+            } else {
+                sched.on_full_clean(now);
+            }
+        }
+        CleanKind::CachePurge => sched.on_cache_purge(now),
+    }
+
+    let kind_label = match kind {
+        CleanKind::Full => "전체",
+        CleanKind::CachePurge => "스탠바이 캐시",
+    };
+    let mode = if manual { "수동" } else { "자동" };
+    log::info(&format!(
+        "{mode} 정리({kind_label}) 완료: {}, {}ms, 성공 [{}], 실패 [{}]",
+        format_freed_phrase(report.freed_bytes),
+        report.duration_ms,
+        report.succeeded.join(", "),
+        report.failed.join(", ")
+    ));
+
+    shared.manual_clean.store(manual, Ordering::SeqCst);
+    *shared.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    shared.cleaning.store(false, Ordering::SeqCst);
+    post_to_ui(shared, WM_APP_CLEAN_DONE, usize::from(manual), 0);
+}
+
+fn spawn_update_check(shared: Arc<Shared>, manual: bool) {
+    let _ = thread::Builder::new()
+        .name("dalbear-update-check".into())
+        .spawn(move || {
+            let current = updater::current_version();
+            match updater::check_for_update(&current) {
+                Ok(Some(update)) => {
+                    *shared
+                        .update_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = UpdateState::Available(update);
+                    post_to_ui(&shared, WM_APP_UPDATE, 1, 0);
+                }
+                Ok(None) => {
+                    {
+                        let mut state = shared
+                            .update_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if manual || !matches!(*state, UpdateState::Available(_)) {
+                            *state = UpdateState::UpToDate { version: current };
+                        }
+                    }
+                    post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+                }
+                Err(err) => {
+                    log::warn(&format!("업데이트 확인 실패: {err}"));
+                    if manual {
+                        *shared
+                            .update_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            UpdateState::Failed { message: err };
+                        post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+                    }
+                }
+            }
+            shared.update_busy.store(false, Ordering::SeqCst);
+        });
+}
+
+fn spawn_install_update(shared: Arc<Shared>, update: AvailableUpdate) {
+    let _ = thread::Builder::new()
+        .name("dalbear-update-install".into())
+        .spawn(move || {
+            let prepared = match updater::download_and_verify(&update, &updater::update_dir()) {
+                Ok(path) => path,
+                Err(err) => {
+                    log::error(&format!("업데이트 다운로드 실패: {err}"));
+                    fail_install(&shared, err);
+                    return;
+                }
+            };
+
+            *shared
+                .update_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = UpdateState::Installing {
+                version: update.version.clone(),
+            };
+            post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+
+            let exe = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(err) => {
+                    fail_install(&shared, format!("실행 파일 경로를 찾을 수 없습니다: {err}"));
+                    return;
+                }
+            };
+            match updater::apply_update(&prepared, &exe, env!("CARGO_PKG_VERSION")) {
+                Ok(()) => {
+                    log::info("업데이트 적용 완료, 새 버전 시작");
+                    post_to_ui(&shared, WM_APP_UPDATE_EXIT, 0, 0);
+                }
+                Err(err) => {
+                    log::error(&format!("업데이트 적용 실패: {err}"));
+                    fail_install(&shared, err);
+                }
+            }
+        });
+}
+
+fn fail_install(shared: &Shared, message: String) {
+    *shared
+        .update_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = UpdateState::Failed { message };
+    shared.update_busy.store(false, Ordering::SeqCst);
+    post_to_ui(shared, WM_APP_UPDATE, 2, 0);
+}
+
+unsafe extern "system" fn main_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            if !cs.is_null() {
+                let app_ptr = (*cs).lpCreateParams as *mut App;
+                if !app_ptr.is_null() {
+                    let app = &mut *app_ptr;
+                    app.hwnd = hwnd;
+                    app.shared.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if app_ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let app = &mut *app_ptr;
+
+        match msg {
+            WM_CREATE => app.on_create(),
+            WM_COMMAND => {
+                app.on_command(wparam, lparam);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                if (wparam.0 as u32) & 0xFFFF == SIZE_MINIMIZED {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                app.shared.shutdown.store(true, Ordering::SeqCst);
+                app.shared.wake();
+                app.tray.remove();
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                app.on_timer(wparam.0);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = (wparam.0 & 0xFFFF) as u32;
+                let rect = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                ui::layout(&mut app.ui, dpi);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                FillRect(hdc, &rc, app.ui.bg_brush);
+                LRESULT(1)
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                SetBkMode(hdc, TRANSPARENT);
+                SetBkColor(hdc, ui::COLOR_BG);
+                SetTextColor(hdc, ui::COLOR_TEXT);
+                LRESULT(app.ui.bg_brush.0 as isize)
+            }
+            WM_DRAWITEM => {
+                let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                if dis.CtlType == ODT_BUTTON {
+                    ui::draw_nav_item(&app.ui, dis);
+                }
+                LRESULT(1)
+            }
+            WM_APP_TRAY => {
+                let raw = lparam.0 as usize;
+                let event = (raw & 0xFFFF) as u32;
+                let icon_id = ((raw >> 16) & 0xFFFF) as u32;
+                if icon_id == tray::TRAY_ICON_ID {
+                    let x = (wparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    tray::handle_tray_event(app, event, x, y);
+                }
+                LRESULT(0)
+            }
+            WM_APP_METRICS => {
+                app.on_metrics();
+                LRESULT(0)
+            }
+            WM_APP_CLEAN_START => {
+                app.on_clean_start((wparam.0 & 1) != 0);
+                LRESULT(0)
+            }
+            WM_APP_CLEAN_DONE => {
+                app.on_clean_done((wparam.0 & 1) != 0);
+                LRESULT(0)
+            }
+            WM_APP_UPDATE => {
+                app.on_update_message(wparam.0 as u32);
+                LRESULT(0)
+            }
+            WM_APP_UPDATE_EXIT => {
+                app.exit_app();
+                LRESULT(0)
+            }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    app.shared.shutdown.store(true, Ordering::SeqCst);
+                    app.tray.remove();
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => {
+                if app.show_request_msg != 0 && msg == app.show_request_msg {
+                    app.show_window();
+                    LRESULT(0)
+                } else if app.taskbar_created_msg != 0 && msg == app.taskbar_created_msg {
+                    app.readd_tray();
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+        }
+    }
+}
+
+pub fn run(config: Config, args: AppArgs) -> i32 {
+    let hinst = unsafe {
+        GetModuleHandleW(None)
+            .map(|m| HINSTANCE(m.0))
+            .unwrap_or_default()
+    };
+    ui::register_classes(hinst);
+
+    let class_name = w!("DalbearCleanerMainWindow");
+    let icon =
+        unsafe { LoadIconW(Some(hinst), PCWSTR(std::ptr::dangling::<u16>())).unwrap_or_default() };
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(main_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: icon,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        hbrBackground: HBRUSH::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: class_name,
+        hIconSm: icon,
+    };
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        log::error("메인 창 클래스 등록 실패");
+        return 1;
+    }
+
+    let app = Box::new(App::new(config, args));
+    let app_ptr = Box::into_raw(app);
+
+    let created = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("DalbearCleaner"),
+            ui::main_window_style(),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            640,
+            720,
+            None,
+            None,
+            Some(hinst),
+            Some(app_ptr as *const c_void),
+        )
+    };
+    if let Err(err) = created {
+        log::error(&format!("메인 창 생성 실패: {err}"));
+        unsafe {
+            drop(Box::from_raw(app_ptr));
+        }
+        return 1;
+    }
+
+    let mut msg = MSG::default();
+    let code = loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 == 0 {
+            break msg.wParam.0 as i32;
+        }
+        if ret.0 == -1 {
+            break 1;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    };
+
+    unsafe {
+        drop(Box::from_raw(app_ptr));
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_autostart_and_updated_arguments() {
+        assert_eq!(
+            AppArgs::parse(&["exe".into()]),
+            AppArgs {
+                autostart: false,
+                updated_from: None
+            }
+        );
+        assert_eq!(
+            AppArgs::parse(&["exe".into(), "--autostart".into()]),
+            AppArgs {
+                autostart: true,
+                updated_from: None
+            }
+        );
+        assert_eq!(
+            AppArgs::parse(&["exe".into(), "--updated".into(), "0.1.0".into()]),
+            AppArgs {
+                autostart: false,
+                updated_from: Some("0.1.0".into())
+            }
+        );
+        // Missing value after --updated is ignored.
+        assert_eq!(
+            AppArgs::parse(&["exe".into(), "--updated".into()]),
+            AppArgs::default()
+        );
+        assert_eq!(
+            AppArgs::parse(&[
+                "exe".into(),
+                "--noise".into(),
+                "--updated".into(),
+                "0.2.0".into(),
+                "--autostart".into(),
+            ]),
+            AppArgs {
+                autostart: true,
+                updated_from: Some("0.2.0".into())
+            }
+        );
+    }
+
+    #[test]
+    fn restored_defaults_keep_only_autostart_setting() {
+        let cfg = restored_defaults(true);
+        assert!(cfg.general.run_at_startup);
+        assert!(cfg.general.clean_on_tray_click);
+        assert!(cfg.general.auto_check_updates);
+        assert_eq!(cfg.auto_clean, crate::config::AutoCleanConfig::default());
+        assert_eq!(cfg.targets, crate::config::TargetConfig::default());
+
+        let cfg = restored_defaults(false);
+        assert!(!cfg.general.run_at_startup);
+    }
+
+    #[test]
+    fn manual_clean_request_is_deduplicated_by_pending_and_cleaning_flags() {
+        let shared = Shared::new(Config::default());
+        assert!(shared.request_manual_clean());
+        assert!(!shared.request_manual_clean());
+        let req = shared.take_clean_request().expect("request queued");
+        assert_eq!(
+            req,
+            CleanRequest {
+                kind: CleanKind::Full,
+                manual: true
+            }
+        );
+        assert!(shared.take_clean_request().is_none());
+        assert!(shared.request_manual_clean());
+
+        let shared = Shared::new(Config::default());
+        shared.cleaning.store(true, Ordering::SeqCst);
+        assert!(!shared.request_manual_clean());
+    }
+}

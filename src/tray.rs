@@ -1,0 +1,393 @@
+//! System tray icon (Shell_NotifyIcon v4), balloons and context menu.
+
+use crate::app::App;
+use crate::memory::Metrics;
+use crate::util::{format_percent, wide};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, SetForegroundWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
+};
+use windows::core::{PCWSTR, w};
+
+pub const TRAY_ICON_ID: u32 = 1;
+/// `NIN_KEYSELECT` (WM_USER + 1); not exported by windows-rs 0.101's Shell module.
+const NIN_KEYSELECT: u32 = 1025;
+/// Tooltip line shown while a clean is running.
+pub const CLEANING_TIP_TEXT: &str = "정리 중...";
+
+pub fn format_tooltip(m: &Metrics) -> String {
+    format!(
+        "DalbearCleaner\n실제 {} · 가상 {} · 워킹 셋 {}",
+        format_percent(m.phys_pct()),
+        format_percent(m.commit_pct()),
+        format_percent(m.ws_pct())
+    )
+}
+
+pub fn cleaning_tooltip() -> String {
+    format!("DalbearCleaner\n{CLEANING_TIP_TEXT}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayCommand {
+    Open = 1,
+    CleanNow = 2,
+    InstallUpdate = 3,
+    CheckUpdate = 4,
+    ToggleAutostart = 5,
+    Exit = 6,
+}
+
+impl TrayCommand {
+    fn from_id(id: u32) -> Option<Self> {
+        match id {
+            1 => Some(Self::Open),
+            2 => Some(Self::CleanNow),
+            3 => Some(Self::InstallUpdate),
+            4 => Some(Self::CheckUpdate),
+            5 => Some(Self::ToggleAutostart),
+            6 => Some(Self::Exit),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Tray {
+    hwnd: HWND,
+    icon_normal: HICON,
+    icon_cleaning: HICON,
+    added: bool,
+    last_tip: String,
+}
+
+fn current_hinstance() -> windows::Win32::Foundation::HINSTANCE {
+    unsafe {
+        GetModuleHandleW(None)
+            .map(|m| windows::Win32::Foundation::HINSTANCE(m.0))
+            .unwrap_or_default()
+    }
+}
+
+impl Tray {
+    pub fn new(hwnd: HWND) -> Self {
+        let fallback = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+        let normal = load_resource_icon(1).unwrap_or(fallback);
+        let cleaning = load_resource_icon(2).unwrap_or(fallback);
+        Self {
+            hwnd,
+            icon_normal: normal,
+            icon_cleaning: cleaning,
+            added: false,
+            last_tip: String::new(),
+        }
+    }
+
+    fn nid(&self, callback_message: u32) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            uCallbackMessage: callback_message,
+            ..Default::default()
+        };
+        nid.Anonymous = NOTIFYICONDATAW_0 {
+            uVersion: NOTIFYICON_VERSION_4,
+        };
+        nid
+    }
+
+    fn nid_plain(&self, callback_message: u32) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            uCallbackMessage: callback_message,
+            ..Default::default()
+        }
+    }
+
+    /// Register the tray icon. `tip` becomes the initial hover tooltip.
+    pub fn add(&mut self, callback_message: u32, tip: &str) {
+        let mut nid = self.nid(callback_message);
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        nid.hIcon = self.icon_normal;
+        copy_utf16(&mut nid.szTip, tip);
+        unsafe {
+            let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+            if ok {
+                let version_nid = self.nid(callback_message);
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &version_nid);
+                self.added = true;
+                self.last_tip = tip.to_string();
+            }
+        }
+    }
+
+    pub fn remove(&mut self) {
+        if !self.added {
+            return;
+        }
+        let nid = self.nid_plain(1);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        self.added = false;
+        self.last_tip.clear();
+    }
+
+    /// Re-register the icon after Explorer restarts (`TaskbarCreated`).
+    pub fn readd(&mut self, callback_message: u32, tip: &str, cleaning: bool) {
+        self.added = false;
+        self.last_tip.clear();
+        self.add(callback_message, tip);
+        if cleaning {
+            self.set_state(true, tip);
+        }
+    }
+
+    pub fn set_tip(&mut self, tip: &str) {
+        if !self.added || self.last_tip == tip {
+            return;
+        }
+        let mut nid = self.nid_plain(0);
+        nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+        copy_utf16(&mut nid.szTip, tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+        self.last_tip = tip.to_string();
+    }
+
+    /// Switch between the normal (ID 1) and cleaning (ID 2) icons with a new tooltip.
+    pub fn set_state(&mut self, cleaning: bool, tip: &str) {
+        if !self.added {
+            return;
+        }
+        let icon = if cleaning {
+            self.icon_cleaning
+        } else {
+            self.icon_normal
+        };
+        let mut nid = self.nid_plain(0);
+        nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        nid.hIcon = icon;
+        copy_utf16(&mut nid.szTip, tip);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+        self.last_tip = tip.to_string();
+    }
+
+    pub fn balloon(&mut self, title: &str, text: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
+        if !self.added {
+            return;
+        }
+        let mut nid = self.nid_plain(0);
+        nid.uFlags = NIF_INFO;
+        copy_utf16(&mut nid.szInfo, text);
+        copy_utf16(&mut nid.szInfoTitle, title);
+        nid.dwInfoFlags = flags;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+}
+
+fn load_resource_icon(id: u16) -> Option<HICON> {
+    unsafe { LoadIconW(Some(current_hinstance()), PCWSTR(id as usize as *const u16)).ok() }
+}
+
+fn copy_utf16(dst: &mut [u16], src: &str) {
+    if dst.is_empty() {
+        return;
+    }
+    let mut count = 0;
+    for unit in src.encode_utf16() {
+        if count + 1 >= dst.len() {
+            break;
+        }
+        dst[count] = unit;
+        count += 1;
+    }
+    dst[count] = 0;
+}
+
+/// Dispatch a tray callback message (NOTIFYICON_VERSION_4 layout).
+pub fn handle_tray_event(app: &mut App, event: u32, x: i32, y: i32) {
+    match event {
+        NIN_SELECT | NIN_KEYSELECT => app.on_tray_left_click(),
+        WM_CONTEXTMENU => show_context_menu(app, x, y),
+        NIN_BALLOONUSERCLICK => app.on_balloon_click(),
+        _ => {}
+    }
+}
+
+fn show_context_menu(app: &mut App, x: i32, y: i32) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open as usize, w!("열기"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayCommand::CleanNow as usize,
+            w!("지금 정리"),
+        );
+        if let Some(label) = app.update_state.menu_install_label() {
+            let label_w = wide(&label);
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                TrayCommand::InstallUpdate as usize,
+                PCWSTR(label_w.as_ptr()),
+            );
+        }
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayCommand::CheckUpdate as usize,
+            w!("업데이트 확인"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let autostart_on = app
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .general
+            .run_at_startup;
+        let flags = if autostart_on {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let _ = AppendMenuW(
+            menu,
+            flags,
+            TrayCommand::ToggleAutostart as usize,
+            w!("Windows 시작 시 실행"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Exit as usize, w!("종료"));
+
+        let (px, py) = if x == -1 || y == -1 || (x == 0 && y == 0) {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            (pt.x, pt.y)
+        } else {
+            (x, y)
+        };
+
+        let _ = SetForegroundWindow(app.hwnd);
+        let chosen = TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0,
+            px,
+            py,
+            app.hwnd,
+            None,
+        );
+        // MSDN: post a benign message so the menu dismisses correctly.
+        let _ = PostMessageW(Some(app.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+
+        match TrayCommand::from_id(chosen.0 as u32) {
+            Some(TrayCommand::Open) => app.show_window(),
+            Some(TrayCommand::CleanNow) => app.request_clean(),
+            Some(TrayCommand::InstallUpdate) => app.confirm_install_update(),
+            Some(TrayCommand::CheckUpdate) => app.request_update_check_manual(),
+            Some(TrayCommand::ToggleAutostart) => {
+                let current = app
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .general
+                    .run_at_startup;
+                app.set_autostart(!current);
+            }
+            Some(TrayCommand::Exit) => app.request_exit(),
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::MIB;
+
+    fn sample() -> Metrics {
+        Metrics {
+            total_phys: 32 * 1024 * MIB,
+            avail_phys: 28 * 1024 * MIB,
+            commit_total: 40 * 1024 * MIB,
+            commit_used: 8 * 1024 * MIB,
+            ws_total: 4 * 1024 * MIB,
+            cached_bytes: 8 * 1024 * MIB,
+        }
+    }
+
+    #[test]
+    fn tooltip_shows_physical_commit_and_working_set_percentages() {
+        let tip = format_tooltip(&sample());
+        assert!(tip.contains("DalbearCleaner"));
+        assert!(tip.contains("실제 12.5%"), "{tip}");
+        assert!(tip.contains("가상 20.0%"), "{tip}");
+        assert!(tip.contains("워킹 셋 12.5%"), "{tip}");
+        assert!(tip.encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn tooltip_stays_within_notify_data_limit_for_extremes() {
+        let m = Metrics {
+            total_phys: 64 * 1024 * MIB,
+            avail_phys: 0,
+            commit_total: 64 * 1024 * MIB,
+            commit_used: 64 * 1024 * MIB,
+            ws_total: 64 * 1024 * MIB,
+            cached_bytes: 0,
+        };
+        let tip = format_tooltip(&m);
+        assert!(
+            tip.encode_utf16().count() < 128,
+            "{} chars",
+            tip.encode_utf16().count()
+        );
+        assert!(tip.contains("실제 100.0%"));
+        assert!(tip.contains("가상 100.0%"));
+        assert!(tip.contains("워킹 셋 100.0%"));
+    }
+
+    #[test]
+    fn cleaning_tooltip_marks_cleaning_state() {
+        let tip = cleaning_tooltip();
+        assert!(tip.contains("DalbearCleaner"));
+        assert!(tip.contains(CLEANING_TIP_TEXT));
+        assert!(tip.encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn copies_strings_into_fixed_utf16_buffers() {
+        let mut buf = [1u16; 6];
+        copy_utf16(&mut buf, "가나다라마바사");
+        assert_eq!(buf[0], '가' as u16);
+        assert_eq!(buf[4], '마' as u16);
+        assert_eq!(buf[5], 0);
+        assert!(!buf.contains(&1));
+
+        let mut empty = [7u16; 4];
+        copy_utf16(&mut empty, "");
+        assert_eq!(empty[0], 0);
+    }
+}
