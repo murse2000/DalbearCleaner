@@ -16,11 +16,15 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     FillRect, HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_BUTTON};
 use windows::Win32::UI::Shell::{NIIF_ERROR, NIIF_INFO, NOTIFY_ICON_INFOTIP_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -158,6 +162,78 @@ impl Shared {
             Some(HWND(raw as *mut c_void))
         }
     }
+
+    /// Queue a manual update check. The engine thread alone claims `update_busy`.
+    pub fn request_update_check(&self) -> bool {
+        if self.update_busy.load(Ordering::SeqCst)
+            || self.update_check_requested.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.update_check_requested.store(true, Ordering::SeqCst);
+        self.wake();
+        true
+    }
+
+    /// Claim exclusive ownership of update work (check/download/install).
+    pub fn begin_update_work(&self) -> bool {
+        self.update_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+pub struct SingleInstance(HANDLE);
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub enum InstanceLock {
+    First(SingleInstance),
+    AlreadyRunning,
+    Unavailable,
+}
+
+/// Try to create a named mutex, optionally retrying while another instance exits.
+pub fn acquire_named_mutex(name: &str, attempts: u32, delay: Duration) -> InstanceLock {
+    let name_w = wide(name);
+    let attempts = attempts.max(1);
+    for attempt in 0..attempts {
+        match unsafe { CreateMutexW(None, false, PCWSTR(name_w.as_ptr())) } {
+            Ok(handle) => {
+                let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+                if already_exists {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    if attempt + 1 < attempts {
+                        thread::sleep(delay);
+                        continue;
+                    }
+                    return InstanceLock::AlreadyRunning;
+                }
+                return InstanceLock::First(SingleInstance(handle));
+            }
+            Err(_) => return InstanceLock::Unavailable,
+        }
+    }
+    InstanceLock::AlreadyRunning
+}
+
+/// Acquire the single-instance mutex. A self-update restart (`--updated`) waits
+/// up to ~10 seconds for the old process to finish exiting.
+pub fn acquire_instance_lock(wait_for_previous: bool) -> InstanceLock {
+    const INSTANCE_MUTEX_NAME: &str = "Local\\DalbearCleanerSingleInstance";
+    if wait_for_previous {
+        acquire_named_mutex(INSTANCE_MUTEX_NAME, 100, Duration::from_millis(100))
+    } else {
+        acquire_named_mutex(INSTANCE_MUTEX_NAME, 1, Duration::from_millis(0))
+    }
 }
 
 pub struct App {
@@ -290,19 +366,9 @@ impl App {
     }
 
     pub fn request_update_check_manual(&mut self) {
-        if self
-            .shared
-            .update_busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-        self.set_update_state(UpdateState::Checking);
-        self.shared
-            .update_check_requested
-            .store(true, Ordering::SeqCst);
-        self.shared.wake();
+        // The engine thread claims `update_busy` and reports `Checking` once it
+        // actually starts the worker, so there is no busy-flag deadlock.
+        let _ = self.shared.request_update_check();
     }
 
     pub fn confirm_install_update(&mut self) {
@@ -361,8 +427,7 @@ impl App {
         if self.pending_exit {
             return;
         }
-        let cleaning = self.shared.cleaning.load(Ordering::SeqCst) || self.cleaning;
-        let text = if cleaning {
+        let text = if self.is_cleaning() {
             "메모리 정리가 진행 중입니다.\n정리가 끝난 후 종료합니다.\n\n종료하시겠습니까?"
         } else {
             "DalbearCleaner를 종료하시겠습니까?\n\n종료하면 자동 정리와 트레이 아이콘이 중지됩니다."
@@ -370,13 +435,19 @@ impl App {
         if !confirm(self.hwnd, text, "DalbearCleaner 종료") {
             return;
         }
-        if cleaning {
+        // The modal dialog above dispatches WM_APP_CLEAN_DONE, so decide from
+        // fresh state rather than the snapshot taken before showing it.
+        if self.is_cleaning() {
             self.pending_exit = true;
             self.shared.shutdown.store(true, Ordering::SeqCst);
             log::info("정리 완료 후 종료 대기");
         } else {
             self.exit_app();
         }
+    }
+
+    fn is_cleaning(&self) -> bool {
+        self.cleaning || self.shared.cleaning.load(Ordering::SeqCst)
     }
 
     fn exit_app(&mut self) {
@@ -772,9 +843,12 @@ fn post_to_ui(shared: &Shared, msg: u32, wparam: usize, lparam: isize) {
 }
 
 fn spawn_engine(shared: Arc<Shared>) {
-    let _ = thread::Builder::new()
+    if let Err(err) = thread::Builder::new()
         .name("dalbear-engine".into())
-        .spawn(move || engine_loop(shared));
+        .spawn(move || engine_loop(shared))
+    {
+        log::error(&format!("정리 엔진 스레드 시작 실패: {err}"));
+    }
 }
 
 fn engine_loop(shared: Arc<Shared>) {
@@ -796,11 +870,7 @@ fn engine_loop(shared: Arc<Shared>) {
             continue;
         }
 
-        if shared.update_check_requested.swap(false, Ordering::SeqCst)
-            && shared
-                .update_busy
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
+        if shared.update_check_requested.swap(false, Ordering::SeqCst) && shared.begin_update_work()
         {
             spawn_update_check(shared.clone(), true);
         }
@@ -851,12 +921,7 @@ fn engine_loop(shared: Arc<Shared>) {
                     None => now_secs >= 3,
                     Some(t) => now_secs.saturating_sub(t) >= updater::UPDATE_RECHECK_SECS,
                 };
-                if due
-                    && shared
-                        .update_busy
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
+                if due && shared.begin_update_work() {
                     last_auto_check = Some(now_secs);
                     spawn_update_check(shared.clone(), false);
                 }
@@ -941,85 +1006,114 @@ fn run_clean(
 }
 
 fn spawn_update_check(shared: Arc<Shared>, manual: bool) {
-    let _ = thread::Builder::new()
+    let worker_shared = shared.clone();
+    let spawned = thread::Builder::new()
         .name("dalbear-update-check".into())
-        .spawn(move || {
-            let current = updater::current_version();
-            match updater::check_for_update(&current) {
-                Ok(Some(update)) => {
-                    *shared
-                        .update_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = UpdateState::Available(update);
-                    post_to_ui(&shared, WM_APP_UPDATE, 1, 0);
-                }
-                Ok(None) => {
-                    {
-                        let mut state = shared
-                            .update_state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if manual || !matches!(*state, UpdateState::Available(_)) {
-                            *state = UpdateState::UpToDate { version: current };
-                        }
-                    }
-                    post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
-                }
-                Err(err) => {
-                    log::warn(&format!("업데이트 확인 실패: {err}"));
-                    if manual {
-                        *shared
-                            .update_state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            UpdateState::Failed { message: err };
-                        post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
-                    }
-                }
-            }
-            shared.update_busy.store(false, Ordering::SeqCst);
-        });
-}
-
-fn spawn_install_update(shared: Arc<Shared>, update: AvailableUpdate) {
-    let _ = thread::Builder::new()
-        .name("dalbear-update-install".into())
-        .spawn(move || {
-            let prepared = match updater::download_and_verify(&update, &updater::update_dir()) {
-                Ok(path) => path,
-                Err(err) => {
-                    log::error(&format!("업데이트 다운로드 실패: {err}"));
-                    fail_install(&shared, err);
-                    return;
-                }
-            };
-
+        .spawn(move || update_check_worker(worker_shared, manual));
+    if spawned.is_err() {
+        log::error("업데이트 확인 스레드 시작 실패");
+        if manual {
             *shared
                 .update_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = UpdateState::Installing {
-                version: update.version.clone(),
+                .unwrap_or_else(|e| e.into_inner()) = UpdateState::Failed {
+                message: "업데이트 확인 스레드를 시작하지 못했습니다".into(),
             };
             post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+        }
+        shared.update_busy.store(false, Ordering::SeqCst);
+    }
+}
 
-            let exe = match std::env::current_exe() {
-                Ok(path) => path,
-                Err(err) => {
-                    fail_install(&shared, format!("실행 파일 경로를 찾을 수 없습니다: {err}"));
-                    return;
-                }
-            };
-            match updater::apply_update(&prepared, &exe, env!("CARGO_PKG_VERSION")) {
-                Ok(()) => {
-                    log::info("업데이트 적용 완료, 새 버전 시작");
-                    post_to_ui(&shared, WM_APP_UPDATE_EXIT, 0, 0);
-                }
-                Err(err) => {
-                    log::error(&format!("업데이트 적용 실패: {err}"));
-                    fail_install(&shared, err);
+fn update_check_worker(shared: Arc<Shared>, manual: bool) {
+    if manual {
+        *shared
+            .update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = UpdateState::Checking;
+        post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+    }
+    let current = updater::current_version();
+    match updater::check_for_update(&current) {
+        Ok(Some(update)) => {
+            *shared
+                .update_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = UpdateState::Available(update);
+            post_to_ui(&shared, WM_APP_UPDATE, 1, 0);
+        }
+        Ok(None) => {
+            {
+                let mut state = shared
+                    .update_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if manual || !matches!(*state, UpdateState::Available(_)) {
+                    *state = UpdateState::UpToDate { version: current };
                 }
             }
-        });
+            post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+        }
+        Err(err) => {
+            log::warn(&format!("업데이트 확인 실패: {err}"));
+            if manual {
+                *shared
+                    .update_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = UpdateState::Failed { message: err };
+                post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+            }
+        }
+    }
+    shared.update_busy.store(false, Ordering::SeqCst);
+}
+
+fn spawn_install_update(shared: Arc<Shared>, update: AvailableUpdate) {
+    let worker_shared = shared.clone();
+    let spawned = thread::Builder::new()
+        .name("dalbear-update-install".into())
+        .spawn(move || install_update_worker(worker_shared, update));
+    if spawned.is_err() {
+        log::error("업데이트 설치 스레드 시작 실패");
+        fail_install(&shared, "업데이트 설치 스레드를 시작하지 못했습니다".into());
+    }
+}
+
+fn install_update_worker(shared: Arc<Shared>, update: AvailableUpdate) {
+    let prepared = match updater::download_and_verify(&update, &updater::update_dir()) {
+        Ok(path) => path,
+        Err(err) => {
+            log::error(&format!("업데이트 다운로드 실패: {err}"));
+            fail_install(&shared, err);
+            return;
+        }
+    };
+
+    *shared
+        .update_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = UpdateState::Installing {
+        version: update.version.clone(),
+    };
+    post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            fail_install(&shared, format!("실행 파일 경로를 찾을 수 없습니다: {err}"));
+            return;
+        }
+    };
+    match updater::apply_update(&prepared, &exe, env!("CARGO_PKG_VERSION")) {
+        Ok(()) => {
+            log::info("업데이트 적용 완료, 새 버전 시작");
+            post_to_ui(&shared, WM_APP_UPDATE_EXIT, 0, 0);
+        }
+        Err(err) => {
+            log::error(&format!("업데이트 적용 실패: {err}"));
+            fail_install(&shared, err);
+        }
+    }
 }
 
 fn fail_install(shared: &Shared, message: String) {
@@ -1185,8 +1279,9 @@ pub fn run(config: Config, args: AppArgs) -> i32 {
     ui::register_classes(hinst);
 
     let class_name = w!("DalbearCleanerMainWindow");
-    let icon =
-        unsafe { LoadIconW(Some(hinst), PCWSTR(std::ptr::dangling::<u16>())).unwrap_or_default() };
+    let icon = unsafe {
+        LoadIconW(Some(hinst), PCWSTR(std::ptr::without_provenance::<u16>(1))).unwrap_or_default()
+    };
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: WNDCLASS_STYLES(0),
@@ -1312,6 +1407,37 @@ mod tests {
 
         let cfg = restored_defaults(false);
         assert!(!cfg.general.run_at_startup);
+    }
+
+    #[test]
+    fn manual_update_check_request_is_consumed_only_after_engine_claims_busy() {
+        let shared = Shared::new(Config::default());
+        assert!(shared.request_update_check());
+        assert!(!shared.request_update_check());
+        assert!(shared.update_check_requested.swap(false, Ordering::SeqCst));
+        assert!(shared.begin_update_work());
+        assert!(shared.update_busy.load(Ordering::SeqCst));
+        assert!(!shared.request_update_check());
+        shared.update_busy.store(false, Ordering::SeqCst);
+        assert!(shared.request_update_check());
+    }
+
+    #[test]
+    fn updated_instance_lock_retries_then_succeeds_after_release() {
+        let name = format!("Local\\DalbearCleanerTest-{}", std::process::id());
+        let InstanceLock::First(first) = acquire_named_mutex(&name, 1, Duration::from_millis(5))
+        else {
+            panic!("first lock expected");
+        };
+        assert!(matches!(
+            acquire_named_mutex(&name, 3, Duration::from_millis(10)),
+            InstanceLock::AlreadyRunning
+        ));
+        drop(first);
+        assert!(matches!(
+            acquire_named_mutex(&name, 1, Duration::from_millis(5)),
+            InstanceLock::First(_)
+        ));
     }
 
     #[test]

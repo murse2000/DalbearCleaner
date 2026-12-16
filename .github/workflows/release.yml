@@ -20,6 +20,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Verify tag matches Cargo.toml version
+        shell: pwsh
+        run: ./tools/check-release-tag.ps1 -Tag "${{ github.ref_name }}"
+
       - name: Test
         run: cargo test --locked
 

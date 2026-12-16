@@ -245,6 +245,17 @@ pub fn download_and_verify(update: &AvailableUpdate, dir: &Path) -> Result<PathB
     Ok(target)
 }
 
+/// Copy the verified download next to the install target so the later rename
+/// stays on the same volume.
+pub fn stage_next_to_install(prepared: &Path, install_path: &Path) -> Result<PathBuf, String> {
+    let staged = install_path.with_extension("exe.new");
+    if staged == prepared {
+        return Ok(staged);
+    }
+    std::fs::copy(prepared, &staged).map_err(|e| format!("새 버전 파일 준비 실패: {e}"))?;
+    Ok(staged)
+}
+
 /// Rename the running exe to `.old`, move the verified exe into place and start it.
 /// Restores the backup if anything fails. The caller should exit on success.
 pub fn apply_update(
@@ -252,14 +263,18 @@ pub fn apply_update(
     install_path: &Path,
     current_version: &str,
 ) -> Result<(), String> {
+    let staged = stage_next_to_install(prepared, install_path)?;
     let backup = backup_path(install_path);
     let _ = std::fs::remove_file(&backup);
 
-    std::fs::rename(install_path, &backup)
-        .map_err(|e| format!("기존 실행 파일 이름 변경 실패: {e}"))?;
+    if let Err(e) = std::fs::rename(install_path, &backup) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("기존 실행 파일 이름 변경 실패: {e}"));
+    }
 
-    if let Err(e) = std::fs::rename(prepared, install_path) {
+    if let Err(e) = std::fs::rename(&staged, install_path) {
         let _ = std::fs::rename(&backup, install_path);
+        let _ = std::fs::remove_file(&staged);
         return Err(format!("새 버전 파일 교체 실패: {e}"));
     }
 
@@ -268,6 +283,7 @@ pub fn apply_update(
         let _ = std::fs::rename(&backup, install_path);
         return Err(e);
     }
+    let _ = std::fs::remove_file(prepared);
     Ok(())
 }
 
@@ -455,5 +471,27 @@ mod tests {
             backup_path(Path::new(r"D:\App\DalbearCleaner.exe")),
             PathBuf::from(r"D:\App\DalbearCleaner.exe.old")
         );
+    }
+
+    #[test]
+    fn stage_next_to_install_copies_beside_install_target() {
+        let base = std::env::temp_dir().join(format!("dalbear-stage-{}", std::process::id()));
+        let src_dir = base.join("update");
+        let dst_dir = base.join("install");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let prepared = src_dir.join("DalbearCleaner-0.2.0.exe.new");
+        std::fs::write(&prepared, b"MZ-new-binary").unwrap();
+        let install = dst_dir.join("DalbearCleaner.exe");
+        std::fs::write(&install, b"MZ-old-binary").unwrap();
+
+        let staged = stage_next_to_install(&prepared, &install).unwrap();
+        assert_eq!(staged.parent(), Some(dst_dir.as_path()));
+        assert_eq!(std::fs::read(&staged).unwrap(), b"MZ-new-binary");
+        assert_eq!(std::fs::read(&install).unwrap(), b"MZ-old-binary");
+
+        let missing = dst_dir.join("missing").join("DalbearCleaner.exe");
+        assert!(stage_next_to_install(&prepared, &missing).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

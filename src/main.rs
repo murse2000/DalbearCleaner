@@ -2,10 +2,7 @@
 
 use dalbear_cleaner::{app, autostart, config, log, updater};
 use std::mem::size_of;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM,
-};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
     ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
 };
@@ -16,38 +13,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, PostMessageW, RegisterWindowMessageW,
 };
 use windows::core::w;
-
-struct SingleInstance(HANDLE);
-
-impl Drop for SingleInstance {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-enum InstanceLock {
-    First(SingleInstance),
-    AlreadyRunning,
-    Unavailable,
-}
-
-fn acquire_single_instance() -> InstanceLock {
-    unsafe {
-        match CreateMutexW(None, false, w!("Local\\DalbearCleanerSingleInstance")) {
-            Ok(handle) => {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
-                    let _ = CloseHandle(handle);
-                    InstanceLock::AlreadyRunning
-                } else {
-                    InstanceLock::First(SingleInstance(handle))
-                }
-            }
-            Err(_) => InstanceLock::Unavailable,
-        }
-    }
-}
 
 fn notify_existing_instance() {
     unsafe {
@@ -97,13 +62,15 @@ fn main() {
         let _ = InitCommonControlsEx(&icc);
     }
 
-    let _instance = match acquire_single_instance() {
-        InstanceLock::First(guard) => Some(guard),
-        InstanceLock::AlreadyRunning => {
+    // A self-update restart (`--updated`) briefly races with the exiting old
+    // process for the single-instance mutex, so wait for it to let go.
+    let _instance = match app::acquire_instance_lock(parsed.updated_from.is_some()) {
+        app::InstanceLock::First(guard) => Some(guard),
+        app::InstanceLock::AlreadyRunning => {
             notify_existing_instance();
             return;
         }
-        InstanceLock::Unavailable => None,
+        app::InstanceLock::Unavailable => None,
     };
 
     let mut cfg = config::load();

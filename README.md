@@ -75,13 +75,31 @@ cargo build --release --locked
 
 ### 실행 파일을 비관리자 셸에서 테스트할 때
 
-`cargo test`는 라이브러리 단위 테스트 46개(설정, 메모리 샘플링, 정리 엔진, 스케줄러 정책, 업데이트 파싱/검증, 트레이 툴팁, UI 문자열/DPI 스케일, 인자 파싱 등)를 실행합니다. 실제 GUI·트레이·UAC 동작은 관리자 권한으로 `target/release/DalbearCleaner.exe`를 직접 실행해 확인해야 합니다.
+`cargo test`는 라이브러리 단위 테스트 49개(설정, 메모리 샘플링, 정리 엔진, 스케줄러 정책, 업데이트 파싱/검증/스테이징, 트레이 툴팁, UI 문자열/DPI 스케일, 인자 파싱, 수동 업데이트 확인/단일 인스턴스 상태 전이 등)를 실행합니다. 실제 GUI·트레이·UAC 동작은 관리자 권한으로 `target/release/DalbearCleaner.exe`를 직접 실행해 확인해야 합니다.
+
+## 수동 확인 체크리스트
+
+관리자 권한 셸에서 `target\release\DalbearCleaner.exe`를 실행해 아래 항목을 확인합니다.
+
+- 실행 직후 트레이에 정상 아이콘(ID 1)만 보이고 창은 숨겨져 있음.
+- 트레이 호버 툴팁에 실제·가상·워킹 셋 사용률이 1초마다 갱신됨.
+- 트레이 좌클릭으로 즉시 정리(기본값)되고, 정리 중에는 청소 아이콘(ID 2)과 `정리 중...` 툴팁, 홈 버튼 `정리 중...` 비활성이 표시됨. 설정에서 `트레이 아이콘 클릭 시 바로 정리`를 끄면 좌클릭 시 창이 열림.
+- 수동 정리 완료 시에만 `메모리 정리 완료 · N 확보` 풍선이 표시되고, 자동 정리는 풍선 없이 지표·결과 라벨만 갱신됨.
+- 우클릭 메뉴: 열기 / 지금 정리 / 업데이트 확인 / Windows 시작 시 실행(체크 표시, 실제 작업 스케줄러 등록·해제) / 종료.
+- 정리가 진행 중일 때 종료를 누르면 `정리 후 종료` 안내가 나오고 정리 완료 후 종료됨. 대화상자를 읽는 동안 정리가 끝난 경우에도 즉시 종료됨.
+- 설정 변경 즉시 `%LOCALAPPDATA%\DalbearCleaner\config.json`에 저장되고, 체크 해제된 콤보가 비활성화됨. `기본값으로`는 Windows 시작 시 실행을 유지한 채 나머지만 복원함.
+- 자동 정리: 사용률 임계치(30~90%), 시간 간격(5~60분), 게임 끊김 예방(캐시 ≥ / 여유 <), 전체 화면 시 건너뛰기를 각각 설정해 동작 확인.
+- 창을 100% / 125% / 150% DPI 모니터 사이로 이동해 폰트·레이아웃이 깨지지 않음.
+- 두 번째 인스턴스를 실행하면 기존 창이 표시되고 새 프로세스는 종료됨.
+- Explorer를 재시작(작업 관리자에서 `Windows 탐색기` 다시 시작)한 뒤 트레이 아이콘이 복구됨.
+- 설정의 `업데이트 확인`으로 최신 버전/새 버전/실패 상태가 표시되고, 새 버전이 있으면 트레이 메뉴에 `vX.Y.Z 업데이트 설치`가 나타남. 설치 후 새 버전이 `--updated`로 시작되며 `업데이트 완료` 풍선이 표시되고 `.exe.old`가 정리됨. 다른 드라이브(예: `D:\Tools\DalbearCleaner.exe`)에 두고도 업데이트가 성공하는지 확인.
+- `schtasks /Run /TN DalbearCleaner` 또는 `--autostart` 인자로 실행 시 창 없이 트레이에만 표시됨.
 
 ## 릴리스
 
 1. `Cargo.toml`의 `version`을 올립니다(예: `0.1.1`).
 2. 변경 사항을 커밋하고 `v0.1.1` 형식의 태그를 푸시합니다.
-3. GitHub Actions(`.github/workflows/release.yml`)가 `windows-latest`에서 `cargo test --locked` → `cargo build --release --locked`를 실행하고, `DalbearCleaner.exe`와 `DalbearCleaner.exe.sha256`을 첨부한 GitHub Release를 `--generate-notes`로 생성합니다.
+3. GitHub Actions(`.github/workflows/release.yml`)가 태그와 `Cargo.toml` 버전 일치를 검증(`tools/check-release-tag.ps1`)한 뒤 `windows-latest`에서 `cargo test --locked` → `cargo build --release --locked`를 실행하고, `DalbearCleaner.exe`와 `DalbearCleaner.exe.sha256`을 첨부한 GitHub Release를 `--generate-notes`로 생성합니다.
 
 ```powershell
 git tag v0.1.0
