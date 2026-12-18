@@ -27,14 +27,21 @@ impl NightColorRuntime {
         }
     }
 
-    fn tick(&mut self, shared: &Shared, cfg: &crate::config::NightColorConfig, now_minutes: f64) {
-        let target = crate::night_color::target_kelvin(cfg, now_minutes)
-            .map(|kelvin| kelvin.round().clamp(0.0, crate::night_color::DAY_KELVIN) as u32)
-            .filter(|&kelvin| kelvin < crate::night_color::DAY_KELVIN as u32);
+    fn tick(&mut self, shared: &Shared, now_minutes: f64) {
         let mut gamma = shared.night_color.lock().unwrap_or_else(|e| e.into_inner());
+        // Read the freshest config while holding the gamma lock so a UI disable
+        // commit cannot be overwritten by a stale snapshot.
+        let cfg = shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .night_color
+            .clone();
+        let target = crate::night_color::quantized_target_kelvin(&cfg, now_minutes);
         match target {
             Some(kelvin) => {
-                let due = self.target != Some(kelvin)
+                let due = (!gamma.is_active() && !self.error_logged)
+                    || self.target != Some(kelvin)
                     || self
                         .last_apply
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
@@ -131,11 +138,7 @@ fn engine_loop(shared: Arc<Shared>) {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let now_secs = start.elapsed().as_secs();
-            night.tick(
-                &shared,
-                &cfg.night_color,
-                crate::util::local_minutes_of_day(),
-            );
+            night.tick(&shared, crate::util::local_minutes_of_day());
 
             let auto_relevant = cfg.auto_clean.physical_percent_enabled
                 || cfg.auto_clean.pagefile_percent_enabled

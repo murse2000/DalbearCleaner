@@ -1076,9 +1076,9 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     move_control(ui.cmb_night_end, 308, 187, 100, combo_h, dpi);
     place_rect(ui.lbl_night_transition, 28, 223, 100, 20, dpi);
     move_control(ui.cmb_night_transition, 160, 219, 120, combo_h, dpi);
-    place_rect(ui.lbl_night_note, 28, 256, 424, 38, dpi);
-    place_rect(ui.lbl_night_note2, 28, 304, 424, 38, dpi);
-    place_rect(ui.lbl_night_note3, 28, 352, 424, 38, dpi);
+    place_rect(ui.lbl_night_note, 28, 252, 424, 64, dpi);
+    place_rect(ui.lbl_night_note2, 28, 322, 424, 48, dpi);
+    place_rect(ui.lbl_night_note3, 28, 378, 424, 20, dpi);
 
     // Settings page: three group boxes.
     place_rect(ui.grp_auto, 16, 62, 448, 174, dpi);

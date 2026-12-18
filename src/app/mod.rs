@@ -536,7 +536,7 @@ impl App {
     }
 
     fn restore_defaults(&mut self) {
-        let text = "자동 정리, 정리 항목, 일반 설정을 기본값으로 되돌리시겠습니까?\nWindows 시작 시 실행 설정은 유지됩니다.";
+        let text = "자동 정리, 정리 항목, 일반 설정, 야간 색온도를 기본값으로 되돌리시겠습니까?\nWindows 시작 시 실행 설정은 유지됩니다.";
         if !confirm(self.hwnd, text, "기본값으로") {
             return;
         }
@@ -1070,6 +1070,7 @@ mod tests {
         );
         assert!(cfg.general.auto_check_updates);
         assert!(!cfg.general.hotkey_enabled);
+        assert_eq!(cfg.night_color, crate::config::NightColorConfig::default());
         assert_eq!(cfg.auto_clean, crate::config::AutoCleanConfig::default());
         assert_eq!(cfg.targets, crate::config::TargetConfig::default());
 

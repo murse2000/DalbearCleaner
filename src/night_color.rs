@@ -71,24 +71,52 @@ pub fn target_kelvin(cfg: &NightColorConfig, now_minutes: f64) -> Option<f64> {
     }
 }
 
-/// Normalized RGB multipliers for a blackbody-like color temperature.
-/// At 6500K and above the white point is neutral.
-pub fn kelvin_rgb(kelvin: f64) -> [f64; 3] {
-    if kelvin >= DAY_KELVIN {
-        return [1.0, 1.0, 1.0];
-    }
-    let kelvin = kelvin.clamp(1000.0, DAY_KELVIN);
+/// Kelvin to apply right now quantized to 10K steps, or `None` when neutral.
+pub fn quantized_target_kelvin(cfg: &NightColorConfig, now_minutes: f64) -> Option<u32> {
+    target_kelvin(cfg, now_minutes)
+        .map(|kelvin| ((kelvin / 10.0).round() * 10.0).clamp(0.0, DAY_KELVIN) as u32)
+        .filter(|&kelvin| kelvin < DAY_KELVIN as u32)
+}
+
+fn blackbody_raw(kelvin: f64) -> [f64; 3] {
     let temp = kelvin / 100.0;
-    let green = 99.4708025861 * temp.ln() - 161.1195681661;
-    let blue = if temp <= 19.0 {
+    let red = if temp <= 66.0 {
+        255.0
+    } else {
+        329.698727446 * (temp - 60.0).powf(-0.1332047592)
+    };
+    let green = if temp <= 66.0 {
+        99.4708025861 * temp.ln() - 161.1195681661
+    } else {
+        288.1221695283 * (temp - 60.0).powf(-0.0755148492)
+    };
+    let blue = if temp >= 66.0 {
+        255.0
+    } else if temp <= 19.0 {
         0.0
     } else {
         138.5177312231 * (temp - 10.0).ln() - 305.0447927307
     };
     [
-        1.0,
-        (green / 255.0).clamp(0.0, 1.0),
-        (blue / 255.0).clamp(0.0, 1.0),
+        red.clamp(0.0, 255.0),
+        green.clamp(0.0, 255.0),
+        blue.clamp(0.0, 255.0),
+    ]
+}
+
+/// Normalized RGB multipliers for a blackbody-like color temperature.
+/// Channels are anchored to 6500K white so the transition at the day boundary is continuous.
+pub fn kelvin_rgb(kelvin: f64) -> [f64; 3] {
+    if !kelvin.is_finite() || kelvin >= DAY_KELVIN {
+        return [1.0, 1.0, 1.0];
+    }
+    let kelvin = kelvin.clamp(1000.0, DAY_KELVIN);
+    let base = blackbody_raw(DAY_KELVIN);
+    let raw = blackbody_raw(kelvin);
+    [
+        (raw[0] / base[0]).clamp(0.0, 1.0),
+        (raw[1] / base[1]).clamp(0.0, 1.0),
+        (raw[2] / base[2]).clamp(0.0, 1.0),
     ]
 }
 
@@ -108,7 +136,7 @@ pub fn gamma_ramp(kelvin: f64) -> GammaRamp {
 /// Owns the original display ramps captured on first use so they can be restored.
 #[derive(Default)]
 pub struct GammaController {
-    originals: Vec<(String, GammaRamp)>,
+    originals: Vec<(String, Option<GammaRamp>)>,
     active: bool,
 }
 
@@ -122,8 +150,9 @@ impl GammaController {
         let ramp = gamma_ramp(kelvin);
         let mut applied = 0usize;
         for device in monitor_devices() {
+            let known = self.originals.iter().any(|(name, _)| *name == device);
             let Some((original, ok)) = with_monitor_dc(&device, |dc| {
-                let original = get_device_ramp(dc);
+                let original = if known { None } else { get_device_ramp(dc) };
                 let ok = set_device_ramp(dc, &ramp);
                 (original, ok)
             }) else {
@@ -131,9 +160,7 @@ impl GammaController {
             };
             if ok {
                 applied += 1;
-                if let Some(original) = original
-                    && !self.originals.iter().any(|(name, _)| *name == device)
-                {
+                if !known {
                     self.originals.push((device, original));
                 }
             }
@@ -145,23 +172,27 @@ impl GammaController {
         Ok(())
     }
 
-    /// Restore every display to the ramp captured before the first change.
+    /// Restore only displays that this controller modified to their captured ramp.
     pub fn restore(&mut self) {
         if !self.active && self.originals.is_empty() {
             return;
         }
+        let present = monitor_devices();
         let neutral = gamma_ramp(DAY_KELVIN);
-        for device in monitor_devices() {
-            let saved = self
-                .originals
-                .iter()
-                .find(|(name, _)| *name == device)
-                .map(|(_, ramp)| *ramp)
-                .unwrap_or(neutral);
-            let _ = with_monitor_dc(&device, |dc| set_device_ramp(dc, &saved));
+        let entries = std::mem::take(&mut self.originals);
+        let mut remaining = Vec::new();
+        for (device, original) in entries {
+            if !present.contains(&device) {
+                continue;
+            }
+            let ramp = original.unwrap_or(neutral);
+            let ok = with_monitor_dc(&device, |dc| set_device_ramp(dc, &ramp)).unwrap_or(false);
+            if !ok {
+                remaining.push((device, original));
+            }
         }
-        self.originals.clear();
-        self.active = false;
+        self.active = !remaining.is_empty();
+        self.originals = remaining;
     }
 }
 
@@ -308,6 +339,62 @@ mod tests {
             0x0031, 0, 0x0041,
         ];
         assert_eq!(utf16_to_string(&units), r"\\.\DISPLAY1");
+    }
+
+    #[test]
+    fn kelvin_rgb_is_continuous_at_day_boundary() {
+        let day = kelvin_rgb(6500.0);
+        assert_eq!(day, [1.0, 1.0, 1.0]);
+        let near = kelvin_rgb(6499.9);
+        for i in 0..3 {
+            assert!((day[i] - near[i]).abs() < 0.001, "{i}: {day:?} vs {near:?}");
+        }
+        assert_eq!(kelvin_rgb(8000.0), [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn kelvin_rgb_handles_low_bound_and_effective_kelvin_clamps_factor() {
+        let lowest = kelvin_rgb(1000.0);
+        assert_eq!(lowest[0], 1.0);
+        assert_eq!(lowest[2], 0.0);
+        assert!(lowest.iter().all(|c| (0.0..=1.0).contains(c)));
+        assert_eq!(effective_kelvin(3400, -1.0), 6500.0);
+        assert_eq!(effective_kelvin(3400, 2.0), 3400.0);
+    }
+
+    #[test]
+    fn night_factor_handles_daytime_schedule_and_midpoint_symmetry() {
+        assert_eq!(night_factor(8.0 * 60.0, 9.0 * 60.0, 17.0 * 60.0, 30.0), 0.0);
+        assert_eq!(
+            night_factor(12.0 * 60.0, 9.0 * 60.0, 17.0 * 60.0, 30.0),
+            1.0
+        );
+        assert!(
+            (night_factor(9.0 * 60.0 + 15.0, 9.0 * 60.0, 17.0 * 60.0, 30.0) - 0.5).abs() < 1e-9
+        );
+        assert_eq!(
+            night_factor(18.0 * 60.0, 9.0 * 60.0, 17.0 * 60.0, 30.0),
+            0.0
+        );
+        let a = night_factor(1.0 * 60.0, 22.0 * 60.0, 6.0 * 60.0, 240.0);
+        let b = night_factor(3.0 * 60.0, 22.0 * 60.0, 6.0 * 60.0, 240.0);
+        assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+        assert!((a - 0.84375).abs() < 1e-9, "{a}");
+    }
+
+    #[test]
+    fn quantized_target_kelvin_steps_and_filters_neutral() {
+        let cfg = NightColorConfig {
+            enabled: true,
+            ..NightColorConfig::default()
+        };
+        assert_eq!(quantized_target_kelvin(&cfg, 12.0 * 60.0), None);
+        assert_eq!(quantized_target_kelvin(&cfg, 23.0 * 60.0), Some(3400));
+        let start = 19.0 * 60.0;
+        assert_eq!(quantized_target_kelvin(&cfg, start + 1.0 / 60.0), None);
+        assert_eq!(quantized_target_kelvin(&cfg, 19.5 * 60.0), Some(4950));
+        let disabled = NightColorConfig::default();
+        assert_eq!(quantized_target_kelvin(&disabled, 23.0 * 60.0), None);
     }
 
     #[test]
