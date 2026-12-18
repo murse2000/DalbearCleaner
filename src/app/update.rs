@@ -52,13 +52,13 @@ impl UpdateNotice {
 }
 
 impl App {
-    pub(crate) fn request_update_check_manual(&mut self) {
+    pub fn request_update_check_manual(&mut self) {
         // The engine thread claims `update_busy` and reports `Checking` once it
         // actually starts the worker, so there is no busy-flag deadlock.
         let _ = self.shared.request_update_check();
     }
 
-    pub(crate) fn confirm_install_update(&mut self) {
+    pub fn confirm_install_update(&mut self) {
         let UpdateState::Available(update) = self.update_state.clone() else {
             return;
         };

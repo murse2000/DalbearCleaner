@@ -854,7 +854,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
         ui.apply_fonts();
         old.delete();
     }
-    let combo_h = scale_logical(260, dpi);
+    let combo_h = 260;
 
     place_rect(ui.nav_home, 16, 12, 88, 32, dpi);
     place_rect(ui.nav_history, 110, 12, 88, 32, dpi);
