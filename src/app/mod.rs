@@ -524,14 +524,20 @@ impl App {
         if !confirm(self.hwnd, text, "기본값으로") {
             return;
         }
-        let candidate = {
+        let (previous_hotkey, candidate) = {
             let guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
-            restored_defaults(guard.general.run_at_startup)
+            (
+                guard.general.hotkey_enabled,
+                restored_defaults(guard.general.run_at_startup),
+            )
         };
         let saved = config::save(&candidate);
         if let Err(err) = commit_config(&self.shared, &candidate, saved) {
             self.notify_config_save_failure(&err);
             return;
+        }
+        if previous_hotkey && !candidate.general.hotkey_enabled {
+            crate::hotkey::unregister(self.hwnd);
         }
         self.ui.apply_config(&candidate);
         self.ui.apply_enabled(&candidate, self.cleaning);
@@ -1000,6 +1006,7 @@ mod tests {
             crate::config::TrayClickAction::Clean
         );
         assert!(cfg.general.auto_check_updates);
+        assert!(!cfg.general.hotkey_enabled);
         assert_eq!(cfg.auto_clean, crate::config::AutoCleanConfig::default());
         assert_eq!(cfg.targets, crate::config::TargetConfig::default());
 
