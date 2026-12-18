@@ -619,12 +619,17 @@ impl Ui {
         for (label, text) in self.metric_values.iter().zip(texts.iter()) {
             set_text(*label, text);
         }
-        unsafe {
-            let _ = InvalidateRect(Some(self.meter), None, false);
+        if !self.meter.0.is_null() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.meter), None, false);
+            }
         }
     }
 
     pub fn invalidate_trend(&self) {
+        if self.trend.0.is_null() {
+            return;
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.trend), None, false);
         }

@@ -62,7 +62,9 @@ unsafe extern "system" fn main_wndproc(
                 app.shared.shutdown.store(true, Ordering::SeqCst);
                 app.shared.wake();
                 app.tray.remove();
-                crate::hotkey::unregister(hwnd);
+                if let Err(err) = crate::hotkey::unregister(hwnd) {
+                    log::warn(&format!("전역 단축키 해제 실패: {err}"));
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }

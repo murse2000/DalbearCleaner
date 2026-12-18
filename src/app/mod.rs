@@ -354,15 +354,31 @@ impl App {
                 self.balloon("전역 단축키 등록 실패", &err, NIIF_ERROR);
                 return;
             }
-            if !self.update_config(|c| c.general.hotkey_enabled = true) {
-                crate::hotkey::unregister(self.hwnd);
+            if !self.update_config(|c| c.general.hotkey_enabled = true)
+                && let Err(err) = crate::hotkey::unregister(self.hwnd)
+            {
+                log::error(&format!("전역 단축키 해제 실패: {err}"));
             }
         } else {
-            crate::hotkey::unregister(self.hwnd);
+            if let Err(err) = crate::hotkey::unregister(self.hwnd) {
+                log::error(&format!("전역 단축키 해제 실패: {err}"));
+            }
             if !self.update_config(|c| c.general.hotkey_enabled = false)
                 && let Err(err) = crate::hotkey::register(self.hwnd)
             {
                 log::error(&format!("전역 단축키 재등록 실패: {err}"));
+                // Re-registration failed after the save failure was rolled back.
+                // Sync the checkbox, in-memory config and disk to the actual
+                // (disabled) system state so they do not claim it is active.
+                ui::set_check(self.ui.chk_hotkey, false);
+                {
+                    let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.general.hotkey_enabled = false;
+                    if let Err(save_err) = config::save(&guard) {
+                        log::warn(&format!("설정 저장 실패: {save_err}"));
+                    }
+                }
+                self.balloon("전역 단축키 재등록 실패", &err, NIIF_ERROR);
             }
         }
     }
@@ -536,8 +552,11 @@ impl App {
             self.notify_config_save_failure(&err);
             return;
         }
-        if previous_hotkey && !candidate.general.hotkey_enabled {
-            crate::hotkey::unregister(self.hwnd);
+        if previous_hotkey
+            && !candidate.general.hotkey_enabled
+            && let Err(err) = crate::hotkey::unregister(self.hwnd)
+        {
+            log::error(&format!("전역 단축키 해제 실패: {err}"));
         }
         self.ui.apply_config(&candidate);
         self.ui.apply_enabled(&candidate, self.cleaning);

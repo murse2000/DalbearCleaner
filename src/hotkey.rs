@@ -10,11 +10,11 @@ pub const HOTKEY_LABEL: &str = "Ctrl+Alt+M";
 
 pub fn register(hwnd: HWND) -> Result<(), String> {
     unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID, MOD_CONTROL | MOD_ALT, 'M' as u32) }
-        .map_err(|e| format!("전역 단축키 등록 실패: {e}"))
+        .map_err(|e| e.to_string())
 }
 
-pub fn unregister(hwnd: HWND) {
-    let _ = unsafe { UnregisterHotKey(Some(hwnd), HOTKEY_ID) };
+pub fn unregister(hwnd: HWND) -> Result<(), String> {
+    unsafe { UnregisterHotKey(Some(hwnd), HOTKEY_ID) }.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
