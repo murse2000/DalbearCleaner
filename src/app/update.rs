@@ -65,10 +65,7 @@ impl App {
         if self.shared.update_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        let text = format!(
-            "DalbearCleaner v{} 버전으로 업데이트하시겠습니까?\n\n다운로드하고 확인한 뒤 프로그램을 다시 시작합니다.",
-            update.version
-        );
+        let text = updater::update_prompt_text(&update);
         if !confirm(self.hwnd, &text, "DalbearCleaner 업데이트") {
             self.shared.update_busy.store(false, Ordering::SeqCst);
             return;

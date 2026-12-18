@@ -15,6 +15,8 @@ pub const MAX_RELEASE_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_CHECKSUM_BYTES: usize = 8 * 1024;
 pub const MAX_EXE_BYTES: usize = 64 * 1024 * 1024;
 pub const UPDATE_RECHECK_SECS: u64 = 24 * 60 * 60;
+pub const MAX_RELEASE_NOTE_LINES: usize = 12;
+pub const MAX_RELEASE_NOTE_CHARS: usize = 600;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -124,6 +126,39 @@ pub fn is_newer(current: &Version, remote_tag: &str) -> bool {
 
 pub fn parse_release(json: &str) -> Result<ReleaseInfo, String> {
     serde_json::from_str(json).map_err(|e| format!("릴리스 정보를 해석할 수 없습니다: {e}"))
+}
+
+/// Normalize and shorten release notes for the install confirmation dialog.
+pub fn summarize_release_notes(notes: &str) -> String {
+    let normalized = notes.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return "릴리스 노트가 없습니다.".to_string();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut truncated = lines.len() > MAX_RELEASE_NOTE_LINES;
+    let mut out = lines
+        .iter()
+        .take(MAX_RELEASE_NOTE_LINES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if out.chars().count() > MAX_RELEASE_NOTE_CHARS {
+        out = out.chars().take(MAX_RELEASE_NOTE_CHARS).collect();
+        truncated = true;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+pub fn update_prompt_text(update: &AvailableUpdate) -> String {
+    format!(
+        "DalbearCleaner v{} 버전으로 업데이트하시겠습니까?\n\n{}\n\n다운로드하고 확인한 뒤 프로그램을 다시 시작합니다.",
+        update.version,
+        summarize_release_notes(&update.notes)
+    )
 }
 
 /// Pick the installable asset when the release is newer than `current`.
@@ -463,6 +498,39 @@ mod tests {
             "업데이트 실패: HTTP 500"
         );
         assert_eq!(UpdateState::Checking.menu_install_label(), None);
+    }
+
+    #[test]
+    fn summarize_release_notes_normalizes_and_handles_empty() {
+        assert_eq!(
+            summarize_release_notes("  \r\n \n"),
+            "릴리스 노트가 없습니다."
+        );
+        let text = summarize_release_notes("첫 줄\r\n\r\n둘째 줄\r\n");
+        assert_eq!(text, "첫 줄\n\n둘째 줄");
+    }
+
+    #[test]
+    fn summarize_release_notes_caps_lines_and_chars_with_ellipsis() {
+        let many: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let capped = summarize_release_notes(&many);
+        assert!(capped.lines().count() <= 12, "{capped}");
+        assert!(capped.ends_with('…'));
+        let long = "가".repeat(1000);
+        let cut = summarize_release_notes(&long);
+        assert!(cut.ends_with('…'));
+        assert!(cut.chars().count() <= 601);
+    }
+
+    #[test]
+    fn update_prompt_includes_version_notes_and_restart_hint() {
+        let release = parse_release(SAMPLE_JSON).unwrap();
+        let mut update = select_update(&release, &v("0.1.0")).unwrap().unwrap();
+        update.notes = "버그 수정\n성능 개선".into();
+        let prompt = update_prompt_text(&update);
+        assert!(prompt.contains("v0.2.0"));
+        assert!(prompt.contains("버그 수정\n성능 개선"));
+        assert!(prompt.contains("다시 시작"));
     }
 
     #[test]
