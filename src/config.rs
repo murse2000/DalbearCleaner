@@ -8,6 +8,7 @@ pub const INTERVAL_OPTIONS: [u32; 7] = [5, 10, 20, 30, 40, 50, 60];
 pub const CACHE_MIN_OPTIONS: [u32; 4] = [512, 1024, 2048, 4096];
 pub const FREE_MAX_OPTIONS: [u32; 5] = [1024, 2048, 4096, 8192, 16384];
 pub const NIGHT_KELVIN_OPTIONS: [u32; 5] = [2700, 3000, 3400, 4000, 5000];
+pub const LATE_NIGHT_KELVIN_OPTIONS: [u32; 7] = [2200, 2400, 2700, 3000, 3400, 4000, 5000];
 pub const NIGHT_TRANSITION_OPTIONS: [u32; 6] = [0, 15, 30, 60, 90, 120];
 pub const NIGHT_HOUR_OPTIONS: [u32; 24] = [
     0, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660, 720, 780, 840, 900, 960, 1020, 1080,
@@ -180,6 +181,7 @@ pub struct NightColorConfig {
     pub enabled: bool,
     pub schedule_mode: NightScheduleMode,
     pub night_kelvin: u32,
+    pub late_night_kelvin: u32,
     pub start_minute: u32,
     pub end_minute: u32,
     pub transition_minutes: u32,
@@ -193,6 +195,7 @@ impl Default for NightColorConfig {
             enabled: false,
             schedule_mode: NightScheduleMode::Fixed,
             night_kelvin: 3400,
+            late_night_kelvin: 2700,
             start_minute: 19 * 60,
             end_minute: 7 * 60,
             transition_minutes: 60,
@@ -214,6 +217,7 @@ impl Config {
         a.free_max_mb = snap(a.free_max_mb, &FREE_MAX_OPTIONS, 4096);
         let n = &mut self.night_color;
         n.night_kelvin = snap(n.night_kelvin, &NIGHT_KELVIN_OPTIONS, 3400);
+        n.late_night_kelvin = snap(n.late_night_kelvin, &LATE_NIGHT_KELVIN_OPTIONS, 2700);
         n.start_minute = snap(n.start_minute, &NIGHT_HOUR_OPTIONS, 19 * 60);
         n.end_minute = snap(n.end_minute, &NIGHT_HOUR_OPTIONS, 7 * 60);
         n.transition_minutes = snap(n.transition_minutes, &NIGHT_TRANSITION_OPTIONS, 60);
@@ -369,6 +373,7 @@ mod tests {
         c.general.tray_click_action = TrayClickAction::OpenWindow;
         c.night_color.enabled = true;
         c.night_color.night_kelvin = 2700;
+        c.night_color.late_night_kelvin = 2200;
         let text = serde_json::to_string(&c).unwrap();
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(c, back);
@@ -405,6 +410,7 @@ mod tests {
         let c = Config::default();
         assert!(!c.night_color.enabled);
         assert_eq!(c.night_color.night_kelvin, 3400);
+        assert_eq!(c.night_color.late_night_kelvin, 2700);
         assert_eq!(c.night_color.start_minute, 19 * 60);
         assert_eq!(c.night_color.end_minute, 7 * 60);
         assert_eq!(c.night_color.transition_minutes, 60);
@@ -416,6 +422,10 @@ mod tests {
             serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
         assert_eq!(partial.night_color, NightColorConfig::default());
         assert_eq!(NIGHT_KELVIN_OPTIONS, [2700, 3000, 3400, 4000, 5000]);
+        assert_eq!(
+            LATE_NIGHT_KELVIN_OPTIONS,
+            [2200, 2400, 2700, 3000, 3400, 4000, 5000]
+        );
         assert_eq!(NIGHT_TRANSITION_OPTIONS, [0, 15, 30, 60, 90, 120]);
         assert_eq!(NIGHT_HOUR_OPTIONS.len(), 24);
         assert_eq!(NIGHT_HOUR_OPTIONS[0], 0);
@@ -426,11 +436,13 @@ mod tests {
     fn night_color_normalize_snaps_values_to_ui_options() {
         let mut c = Config::default();
         c.night_color.night_kelvin = 3333;
+        c.night_color.late_night_kelvin = 2600;
         c.night_color.start_minute = 1130;
         c.night_color.end_minute = 410;
         c.night_color.transition_minutes = 50;
         c.normalize();
         assert_eq!(c.night_color.night_kelvin, 3400);
+        assert_eq!(c.night_color.late_night_kelvin, 2700);
         assert_eq!(c.night_color.start_minute, 1140);
         assert_eq!(c.night_color.end_minute, 420);
         assert_eq!(c.night_color.transition_minutes, 60);
@@ -440,6 +452,7 @@ mod tests {
     fn night_color_sunset_mode_roundtrips_clamps_and_defaults() {
         let mut c = Config::default();
         c.night_color.schedule_mode = NightScheduleMode::SunsetSunrise;
+        c.night_color.late_night_kelvin = 2400;
         c.night_color.latitude = 123.4;
         c.night_color.longitude = -999.0;
         c.normalize();
@@ -457,6 +470,7 @@ mod tests {
         let partial: Config = serde_json::from_str(r#"{"night_color":{"enabled":true}}"#).unwrap();
         assert!(partial.night_color.enabled);
         assert_eq!(partial.night_color.schedule_mode, NightScheduleMode::Fixed);
+        assert_eq!(partial.night_color.late_night_kelvin, 2700);
         assert_eq!(partial.night_color.latitude, 37.5665);
         assert_eq!(partial.night_color.longitude, 126.978);
 

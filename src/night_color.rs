@@ -103,17 +103,58 @@ fn target_kelvin_with_window(
     start_minutes: f64,
     end_minutes: f64,
 ) -> Option<f64> {
-    let factor = night_factor(
+    night_curve_kelvin(
         now_minutes,
         start_minutes,
         end_minutes,
         cfg.transition_minutes as f64,
-    );
-    if factor <= 0.0 {
-        None
-    } else {
-        Some(effective_kelvin(cfg.night_kelvin, factor))
+        cfg.night_kelvin as f64,
+        cfg.late_night_kelvin as f64,
+    )
+}
+
+/// Multi-stage curve: day -> evening target -> gradual late-night target -> day.
+/// Returns `None` outside the night window or when the computed color is neutral.
+pub fn night_curve_kelvin(
+    now_minutes: f64,
+    start_minutes: f64,
+    end_minutes: f64,
+    transition_minutes: f64,
+    evening_kelvin: f64,
+    late_kelvin: f64,
+) -> Option<f64> {
+    let start = start_minutes.rem_euclid(1440.0);
+    let end = end_minutes.rem_euclid(1440.0);
+    if (start - end).abs() < f64::EPSILON {
+        return (evening_kelvin < DAY_KELVIN).then_some(evening_kelvin);
     }
+    let duration = (end - start).rem_euclid(1440.0);
+    let now = now_minutes.rem_euclid(1440.0);
+    let elapsed = (now - start).rem_euclid(1440.0);
+    if elapsed >= duration {
+        return None;
+    }
+    let transition = transition_minutes.clamp(0.0, duration / 2.0);
+    let middle = duration - 2.0 * transition;
+    let temp = if transition <= 0.0 {
+        let progress = elapsed / duration;
+        evening_kelvin + (late_kelvin - evening_kelvin) * smoothstep(progress)
+    } else if middle <= 0.0 {
+        let remaining = if elapsed < duration / 2.0 {
+            elapsed
+        } else {
+            duration - elapsed
+        };
+        DAY_KELVIN + (late_kelvin - DAY_KELVIN) * smoothstep(remaining / transition)
+    } else if elapsed < transition {
+        DAY_KELVIN + (evening_kelvin - DAY_KELVIN) * smoothstep(elapsed / transition)
+    } else if elapsed >= duration - transition {
+        DAY_KELVIN + (late_kelvin - DAY_KELVIN) * smoothstep((duration - elapsed) / transition)
+    } else {
+        let progress = (elapsed - transition) / middle;
+        evening_kelvin + (late_kelvin - evening_kelvin) * smoothstep(progress)
+    };
+    (temp < DAY_KELVIN).then_some(temp)
 }
 
 fn quantize_target(target: Option<f64>) -> Option<u32> {
@@ -466,9 +507,66 @@ mod tests {
         };
         assert_eq!(target_kelvin(&cfg, 12.0 * 60.0), None);
         let night = target_kelvin(&cfg, 23.0 * 60.0).expect("night target");
-        assert!((night - 3400.0).abs() < 1e-6);
+        assert!((night - 3248.8).abs() < 1e-6, "{night}");
         let disabled = NightColorConfig::default();
         assert_eq!(target_kelvin(&disabled, 23.0 * 60.0), None);
+    }
+
+    #[test]
+    fn night_curve_has_day_evening_late_and_cooling_stages() {
+        let curve = |minutes: f64| {
+            night_curve_kelvin(minutes, 19.0 * 60.0, 7.0 * 60.0, 60.0, 3400.0, 2700.0)
+        };
+        assert_eq!(curve(12.0 * 60.0), None);
+        assert_eq!(curve(19.0 * 60.0), None);
+        assert!((curve(19.5 * 60.0).unwrap() - 4950.0).abs() < 1e-6);
+        assert_eq!(curve(20.0 * 60.0), Some(3400.0));
+        assert!((curve(1.0 * 60.0).unwrap() - 3050.0).abs() < 1e-6);
+        assert_eq!(curve(6.0 * 60.0), Some(2700.0));
+        assert!((curve(6.5 * 60.0).unwrap() - 4600.0).abs() < 1e-6);
+        assert_eq!(curve(7.0 * 60.0), None);
+    }
+
+    #[test]
+    fn night_curve_edges_and_single_target_equivalence() {
+        // Zero transition: immediate evening target, then gradual late-night deepening.
+        assert_eq!(
+            night_curve_kelvin(19.0 * 60.0, 19.0 * 60.0, 7.0 * 60.0, 0.0, 3400.0, 2700.0),
+            Some(3400.0)
+        );
+        let later =
+            night_curve_kelvin(23.0 * 60.0, 19.0 * 60.0, 7.0 * 60.0, 0.0, 3400.0, 2700.0).unwrap();
+        assert!(later < 3400.0 && later > 2700.0);
+
+        // late == evening reproduces the previous single-target behavior.
+        for minutes in [19.5 * 60.0, 23.0 * 60.0, 2.0 * 60.0, 6.5 * 60.0] {
+            let got =
+                night_curve_kelvin(minutes, 19.0 * 60.0, 7.0 * 60.0, 60.0, 3400.0, 3400.0).unwrap();
+            let expected =
+                effective_kelvin(3400, night_factor(minutes, 19.0 * 60.0, 7.0 * 60.0, 60.0));
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "{minutes}: {got} vs {expected}"
+            );
+        }
+
+        // start == end keeps the evening target all day.
+        assert_eq!(
+            night_curve_kelvin(12.0 * 60.0, 600.0, 600.0, 60.0, 3400.0, 2700.0),
+            Some(3400.0)
+        );
+        // Transition covering half the night window stays continuous and reaches late temp.
+        assert_eq!(
+            night_curve_kelvin(
+                19.5 * 60.0,
+                19.0 * 60.0,
+                20.0 * 60.0,
+                9999.0,
+                3400.0,
+                2700.0
+            ),
+            Some(2700.0)
+        );
     }
 
     #[test]
@@ -566,20 +664,18 @@ mod tests {
         };
         assert_eq!(target_kelvin_for(&cfg, 12.0 * 60.0, date, 540), None);
         let night = target_kelvin_for(&cfg, 23.0 * 60.0, date, 540).expect("night");
-        assert!((night - 3400.0).abs() < 1e-6);
+        assert!(night < 3400.0 && night > 2700.0, "{night}");
         let early = target_kelvin_for(&cfg, 2.0 * 60.0, date, 540).expect("early morning");
-        assert!((early - 3400.0).abs() < 1e-6);
-        assert_eq!(
-            quantized_target_kelvin_for(&cfg, 23.0 * 60.0, date, 540),
-            Some(3400)
-        );
+        assert!(early < night, "early {early} vs night {night}");
+        let quantized =
+            quantized_target_kelvin_for(&cfg, 23.0 * 60.0, date, 540).expect("quantized night");
+        assert!((2710..=3390).contains(&quantized), "{quantized}");
 
         let polar_cfg = NightColorConfig {
             enabled: true,
             schedule_mode: NightScheduleMode::SunsetSunrise,
             latitude: 85.0,
             longitude: 0.0,
-            transition_minutes: 0,
             ..NightColorConfig::default()
         };
         let polar_summer = LocalDate {
@@ -592,9 +688,15 @@ mod tests {
             None
         );
         // Polar day falls back to the fixed schedule (19:00-07:00).
+        let fallback_evening = target_kelvin_for(&polar_cfg, 20.0 * 60.0, polar_summer, 0)
+            .expect("fallback fixed evening");
+        assert!((fallback_evening - 3400.0).abs() < 1e-6);
         let fallback_night = target_kelvin_for(&polar_cfg, 23.0 * 60.0, polar_summer, 0)
             .expect("fallback fixed night");
-        assert!((fallback_night - 3400.0).abs() < 1e-6);
+        assert!(
+            fallback_night < 3400.0 && fallback_night > 2700.0,
+            "{fallback_night}"
+        );
     }
 
     #[test]
@@ -660,7 +762,11 @@ mod tests {
             ..NightColorConfig::default()
         };
         assert_eq!(quantized_target_kelvin(&cfg, 12.0 * 60.0), None);
-        assert_eq!(quantized_target_kelvin(&cfg, 23.0 * 60.0), Some(3400));
+        assert_eq!(quantized_target_kelvin(&cfg, 20.0 * 60.0), Some(3400));
+        assert_eq!(quantized_target_kelvin(&cfg, 23.0 * 60.0), Some(3250));
+        assert_eq!(quantized_target_kelvin(&cfg, 1.0 * 60.0), Some(3050));
+        assert_eq!(quantized_target_kelvin(&cfg, 6.0 * 60.0), Some(2700));
+        assert_eq!(quantized_target_kelvin(&cfg, 6.5 * 60.0), Some(4600));
         let start = 19.0 * 60.0;
         assert_eq!(quantized_target_kelvin(&cfg, start + 1.0 / 60.0), None);
         assert_eq!(quantized_target_kelvin(&cfg, 19.5 * 60.0), Some(4950));

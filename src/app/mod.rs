@@ -873,6 +873,13 @@ impl App {
                     self.update_config(|c| c.night_color.night_kelvin = v);
                 }
             }
+            ui::ID_CMB_LATE_KELVIN => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_late_night_kelvin()
+                {
+                    self.update_config(|c| c.night_color.late_night_kelvin = v);
+                }
+            }
             ui::ID_CMB_NIGHT_START => {
                 if code == CBN_SELCHANGE
                     && let Some(v) = self.ui.selected_night_start_minute()

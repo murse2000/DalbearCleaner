@@ -18,9 +18,9 @@ use meter::meter_wndproc;
 
 use crate::app::App;
 use crate::config::{
-    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, NIGHT_HOUR_OPTIONS,
-    NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS, NightScheduleMode, PERCENT_OPTIONS,
-    TrayClickAction,
+    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, LATE_NIGHT_KELVIN_OPTIONS,
+    NIGHT_HOUR_OPTIONS, NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS, NightScheduleMode,
+    PERCENT_OPTIONS, TrayClickAction,
 };
 use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
@@ -64,8 +64,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
-const LOGICAL_WIDTH: i32 = 440;
-const LOGICAL_HEIGHT: i32 = 520;
+const LOGICAL_WIDTH: i32 = 400;
+const LOGICAL_HEIGHT: i32 = 448;
 
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
@@ -127,6 +127,7 @@ pub const ID_CMB_NIGHT_TRANSITION: usize = 504;
 pub const ID_CMB_NIGHT_MODE: usize = 505;
 pub const ID_EDIT_NIGHT_LAT: usize = 506;
 pub const ID_EDIT_NIGHT_LON: usize = 507;
+pub const ID_CMB_LATE_KELVIN: usize = 508;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -151,13 +152,13 @@ pub struct Fonts {
 impl Fonts {
     fn create(dpi: u32) -> Self {
         Self {
-            title: make_font(16, FW_BOLD.0 as i32, dpi),
-            group: make_font(13, FW_SEMIBOLD.0 as i32, dpi),
-            body: make_font(12, FW_NORMAL.0 as i32, dpi),
-            small: make_font(11, FW_NORMAL.0 as i32, dpi),
-            button: make_font(15, FW_BOLD.0 as i32, dpi),
-            big: make_font(38, FW_BOLD.0 as i32, dpi),
-            nav: make_font(13, FW_BOLD.0 as i32, dpi),
+            title: make_font(14, FW_BOLD.0 as i32, dpi),
+            group: make_font(12, FW_SEMIBOLD.0 as i32, dpi),
+            body: make_font(11, FW_NORMAL.0 as i32, dpi),
+            small: make_font(10, FW_NORMAL.0 as i32, dpi),
+            button: make_font(14, FW_BOLD.0 as i32, dpi),
+            big: make_font(34, FW_BOLD.0 as i32, dpi),
+            nav: make_font(12, FW_BOLD.0 as i32, dpi),
         }
     }
 
@@ -215,6 +216,8 @@ pub struct Ui {
     cmb_night_mode: HWND,
     lbl_night_kelvin: HWND,
     cmb_night_kelvin: HWND,
+    lbl_late_kelvin: HWND,
+    cmb_late_kelvin: HWND,
     lbl_night_start: HWND,
     cmb_night_start: HWND,
     lbl_night_end: HWND,
@@ -402,6 +405,10 @@ pub fn create(parent: HWND) -> Ui {
         .into_iter()
         .map(String::from)
         .collect();
+    let late_night_kelvin_items: Vec<String> = LATE_NIGHT_KELVIN_OPTIONS
+        .iter()
+        .map(|v| format!("{v}K"))
+        .collect();
 
     let meter = unsafe {
         CreateWindowExW(
@@ -496,8 +503,10 @@ pub fn create(parent: HWND) -> Ui {
         ),
         lbl_night_mode: make_label(parent, "일정 방식", SS_LEFT, hinst),
         cmb_night_mode: make_combo(parent, ID_CMB_NIGHT_MODE, &night_mode_items, hinst),
-        lbl_night_kelvin: make_label(parent, "야간 색온도", SS_LEFT, hinst),
+        lbl_night_kelvin: make_label(parent, "저녁 색온도", SS_LEFT, hinst),
         cmb_night_kelvin: make_combo(parent, ID_CMB_NIGHT_KELVIN, &night_kelvin_items, hinst),
+        lbl_late_kelvin: make_label(parent, "심야 색온도", SS_LEFT, hinst),
+        cmb_late_kelvin: make_combo(parent, ID_CMB_LATE_KELVIN, &late_night_kelvin_items, hinst),
         lbl_night_start: make_label(parent, "시작 시각", SS_LEFT, hinst),
         cmb_night_start: make_combo(parent, ID_CMB_NIGHT_START, &night_hour_items, hinst),
         lbl_night_end: make_label(parent, "종료 시각", SS_LEFT, hinst),
@@ -515,7 +524,7 @@ pub fn create(parent: HWND) -> Ui {
         edt_night_lon: make_edit(parent, "126.9780", ID_EDIT_NIGHT_LON, hinst),
         lbl_night_note: make_label(
             parent,
-            "시작 시각부터 전환 시간 동안 목표 색온도로 서서히 변하고, 종료 시각 전 전환 시간 동안 원래 색으로 돌아옵니다.\n일몰~일출 자동은 입력한 위도·경도로 계산하며, 극지방 등에서는 고정 시간을 사용합니다.",
+            "시작 시각부터 전환 시간 동안 저녁 색온도로 변하고, 밤 동안 심야 색온도로 서서히 깊어집니다.\n종료 시각 전 전환 시간 동안 원래 색으로 돌아오며, 일몰~일출 자동은 위도·경도로 계산합니다(극지방은 고정 시간).",
             SS_LEFT,
             hinst,
         ),
@@ -627,6 +636,7 @@ impl Ui {
             for cmb in [
                 self.cmb_night_mode,
                 self.cmb_night_kelvin,
+                self.cmb_late_kelvin,
                 self.cmb_night_start,
                 self.cmb_night_end,
                 self.cmb_night_transition,
@@ -639,6 +649,7 @@ impl Ui {
             for label in [
                 self.lbl_night_mode,
                 self.lbl_night_kelvin,
+                self.lbl_late_kelvin,
                 self.lbl_night_start,
                 self.lbl_night_end,
                 self.lbl_night_transition,
@@ -748,6 +759,11 @@ impl Ui {
         set_text(self.edt_night_lat, &format!("{:.4}", n.latitude));
         set_text(self.edt_night_lon, &format!("{:.4}", n.longitude));
         set_combo_by_value(self.cmb_night_kelvin, &NIGHT_KELVIN_OPTIONS, n.night_kelvin);
+        set_combo_by_value(
+            self.cmb_late_kelvin,
+            &LATE_NIGHT_KELVIN_OPTIONS,
+            n.late_night_kelvin,
+        );
         set_combo_by_value(self.cmb_night_start, &NIGHT_HOUR_OPTIONS, n.start_minute);
         set_combo_by_value(self.cmb_night_end, &NIGHT_HOUR_OPTIONS, n.end_minute);
         set_combo_by_value(
@@ -769,6 +785,7 @@ impl Ui {
         let sunset = cfg.night_color.schedule_mode == NightScheduleMode::SunsetSunrise;
         enable_window(self.cmb_night_mode, night);
         enable_window(self.cmb_night_kelvin, night);
+        enable_window(self.cmb_late_kelvin, night);
         enable_window(self.cmb_night_transition, night);
         enable_window(self.cmb_night_start, night && !sunset);
         enable_window(self.cmb_night_end, night && !sunset);
@@ -932,6 +949,10 @@ impl Ui {
         combo_selected_value(self.cmb_night_kelvin, &NIGHT_KELVIN_OPTIONS)
     }
 
+    pub fn selected_late_night_kelvin(&self) -> Option<u32> {
+        combo_selected_value(self.cmb_late_kelvin, &LATE_NIGHT_KELVIN_OPTIONS)
+    }
+
     pub fn selected_night_start_minute(&self) -> Option<u32> {
         combo_selected_value(self.cmb_night_start, &NIGHT_HOUR_OPTIONS)
     }
@@ -1015,6 +1036,8 @@ impl Ui {
             self.cmb_night_mode,
             self.lbl_night_kelvin,
             self.cmb_night_kelvin,
+            self.lbl_late_kelvin,
+            self.cmb_late_kelvin,
             self.lbl_night_start,
             self.cmb_night_start,
             self.lbl_night_end,
@@ -1098,33 +1121,33 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
         ui.apply_fonts();
         old.delete();
     }
-    let combo_h = 260;
+    let combo_h = 200;
 
-    place_rect(ui.nav_home, 12, 8, 98, 28, dpi);
-    place_rect(ui.nav_history, 118, 8, 98, 28, dpi);
-    place_rect(ui.nav_night, 224, 8, 98, 28, dpi);
-    place_rect(ui.nav_settings, 330, 8, 98, 28, dpi);
+    place_rect(ui.nav_home, 12, 4, 88, 24, dpi);
+    place_rect(ui.nav_history, 106, 4, 88, 24, dpi);
+    place_rect(ui.nav_night, 200, 4, 88, 24, dpi);
+    place_rect(ui.nav_settings, 294, 4, 88, 24, dpi);
 
     // Home page.
-    place_rect(ui.home_heading, 20, 42, 250, 22, dpi);
-    place_rect(ui.admin_label, 274, 45, 146, 18, dpi);
-    place_rect(ui.meter, 20, 68, 400, 90, dpi);
-    place_rect(ui.trend, 20, 162, 400, 96, dpi);
-    let row_y = [264, 288, 312, 336];
+    place_rect(ui.home_heading, 20, 34, 210, 20, dpi);
+    place_rect(ui.admin_label, 230, 37, 150, 16, dpi);
+    place_rect(ui.meter, 20, 54, 360, 76, dpi);
+    place_rect(ui.trend, 20, 132, 360, 86, dpi);
+    let row_y = [222, 242, 262, 282];
     for (i, y) in row_y.into_iter().enumerate() {
-        place_rect(ui.metric_names[i], 20, y, 112, 20, dpi);
-        place_rect(ui.metric_values[i], 132, y, 288, 20, dpi);
+        place_rect(ui.metric_names[i], 20, y, 104, 18, dpi);
+        place_rect(ui.metric_values[i], 128, y, 252, 18, dpi);
     }
-    place_rect(ui.btn_clean, 20, 364, 400, 38, dpi);
-    place_rect(ui.last_report, 20, 406, 400, 20, dpi);
-    place_rect(ui.tray_hint, 20, 428, 400, 18, dpi);
-    place_rect(ui.footer_hint, 20, 448, 400, 18, dpi);
-    place_rect(ui.pause_label, 20, 468, 400, 18, dpi);
+    place_rect(ui.btn_clean, 20, 306, 360, 34, dpi);
+    place_rect(ui.last_report, 20, 344, 360, 18, dpi);
+    place_rect(ui.tray_hint, 20, 365, 360, 16, dpi);
+    place_rect(ui.footer_hint, 20, 384, 360, 14, dpi);
+    place_rect(ui.pause_label, 20, 401, 360, 16, dpi);
 
     // History page.
-    place_rect(ui.history_summary, 20, 42, 400, 20, dpi);
-    place_rect(ui.history_list, 20, 66, 400, 408, dpi);
-    place_rect(ui.btn_history_clear, 20, 480, 120, 28, dpi);
+    place_rect(ui.history_summary, 20, 34, 360, 18, dpi);
+    place_rect(ui.history_list, 20, 54, 360, 350, dpi);
+    place_rect(ui.btn_history_clear, 20, 410, 110, 24, dpi);
     if !ui.history_list.0.is_null() {
         for (index, width) in history_column_widths(dpi).into_iter().enumerate() {
             unsafe {
@@ -1139,33 +1162,35 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     }
 
     // Night color page.
-    place_rect(ui.night_heading, 20, 42, 400, 22, dpi);
-    place_rect(ui.grp_night, 16, 64, 408, 360, dpi);
-    place_rect(ui.chk_night_enabled, 28, 84, 384, 20, dpi);
-    place_rect(ui.lbl_night_mode, 28, 112, 78, 18, dpi);
-    move_control(ui.cmb_night_mode, 112, 109, 160, combo_h, dpi);
-    place_rect(ui.lbl_night_kelvin, 28, 142, 78, 18, dpi);
-    move_control(ui.cmb_night_kelvin, 112, 139, 120, combo_h, dpi);
-    place_rect(ui.lbl_night_start, 28, 172, 58, 18, dpi);
-    move_control(ui.cmb_night_start, 90, 169, 92, combo_h, dpi);
-    place_rect(ui.lbl_night_end, 212, 172, 58, 18, dpi);
-    move_control(ui.cmb_night_end, 274, 169, 92, combo_h, dpi);
-    place_rect(ui.lbl_night_transition, 28, 202, 78, 18, dpi);
-    move_control(ui.cmb_night_transition, 112, 199, 110, combo_h, dpi);
-    place_rect(ui.lbl_night_lat, 28, 232, 58, 18, dpi);
-    place_rect(ui.edt_night_lat, 90, 229, 104, 22, dpi);
-    place_rect(ui.lbl_night_lon, 212, 232, 58, 18, dpi);
-    place_rect(ui.edt_night_lon, 274, 229, 128, 22, dpi);
-    place_rect(ui.lbl_night_note, 28, 260, 384, 64, dpi);
-    place_rect(ui.lbl_night_note2, 28, 330, 384, 36, dpi);
-    place_rect(ui.lbl_night_note3, 28, 370, 384, 38, dpi);
+    place_rect(ui.night_heading, 16, 34, 368, 20, dpi);
+    place_rect(ui.grp_night, 12, 58, 376, 312, dpi);
+    place_rect(ui.chk_night_enabled, 24, 76, 352, 18, dpi);
+    place_rect(ui.lbl_night_mode, 24, 102, 64, 16, dpi);
+    move_control(ui.cmb_night_mode, 94, 99, 140, combo_h, dpi);
+    place_rect(ui.lbl_night_kelvin, 24, 126, 64, 16, dpi);
+    move_control(ui.cmb_night_kelvin, 94, 123, 110, combo_h, dpi);
+    place_rect(ui.lbl_late_kelvin, 24, 150, 64, 16, dpi);
+    move_control(ui.cmb_late_kelvin, 94, 147, 110, combo_h, dpi);
+    place_rect(ui.lbl_night_start, 24, 174, 48, 16, dpi);
+    move_control(ui.cmb_night_start, 74, 171, 80, combo_h, dpi);
+    place_rect(ui.lbl_night_end, 176, 174, 48, 16, dpi);
+    move_control(ui.cmb_night_end, 226, 171, 80, combo_h, dpi);
+    place_rect(ui.lbl_night_transition, 24, 198, 64, 16, dpi);
+    move_control(ui.cmb_night_transition, 94, 195, 100, combo_h, dpi);
+    place_rect(ui.lbl_night_lat, 24, 222, 28, 16, dpi);
+    place_rect(ui.edt_night_lat, 58, 219, 80, 20, dpi);
+    place_rect(ui.lbl_night_lon, 160, 222, 28, 16, dpi);
+    place_rect(ui.edt_night_lon, 194, 219, 100, 20, dpi);
+    place_rect(ui.lbl_night_note, 24, 246, 352, 54, dpi);
+    place_rect(ui.lbl_night_note2, 24, 302, 352, 28, dpi);
+    place_rect(ui.lbl_night_note3, 24, 332, 352, 28, dpi);
 
     // Settings page: three group boxes.
-    place_rect(ui.grp_auto, 16, 44, 408, 154, dpi);
-    place_rect(ui.grp_targets, 16, 204, 408, 130, dpi);
-    place_rect(ui.grp_general, 16, 340, 408, 164, dpi);
+    place_rect(ui.grp_auto, 12, 32, 376, 134, dpi);
+    place_rect(ui.grp_targets, 12, 170, 376, 114, dpi);
+    place_rect(ui.grp_general, 12, 288, 376, 144, dpi);
 
-    let auto_rows = [64, 86, 108, 130, 152, 174];
+    let auto_rows = [50, 69, 88, 107, 126, 145];
     for (chk, cmb, lbl, y) in [
         (
             ui.chk_physical,
@@ -1192,20 +1217,20 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
             auto_rows[3],
         ),
     ] {
-        place_rect(chk, 28, y, 110, 20, dpi);
-        move_control(cmb, 140, y - 2, 64, combo_h, dpi);
-        place_rect(lbl, 210, y + 1, 190, 18, dpi);
+        place_rect(chk, 24, y, 100, 18, dpi);
+        move_control(cmb, 126, y - 2, 64, combo_h, dpi);
+        place_rect(lbl, 194, y + 1, 170, 16, dpi);
     }
     let cache_y = auto_rows[4];
-    place_rect(ui.chk_cache_purge, 28, cache_y, 118, 20, dpi);
-    place_rect(ui.lbl_cache_prefix, 146, cache_y + 1, 42, 18, dpi);
-    move_control(ui.cmb_cache_min, 188, cache_y - 2, 76, combo_h, dpi);
-    place_rect(ui.lbl_cache_mid, 266, cache_y + 1, 38, 18, dpi);
-    move_control(ui.cmb_free_max, 306, cache_y - 2, 84, combo_h, dpi);
-    place_rect(ui.chk_fullscreen, 28, auto_rows[5], 384, 20, dpi);
+    place_rect(ui.chk_cache_purge, 24, cache_y, 110, 18, dpi);
+    place_rect(ui.lbl_cache_prefix, 134, cache_y + 1, 36, 16, dpi);
+    move_control(ui.cmb_cache_min, 170, cache_y - 2, 74, combo_h, dpi);
+    place_rect(ui.lbl_cache_mid, 246, cache_y + 1, 34, 16, dpi);
+    move_control(ui.cmb_free_max, 282, cache_y - 2, 78, combo_h, dpi);
+    place_rect(ui.chk_fullscreen, 24, auto_rows[5], 352, 18, dpi);
 
     // Group 2 (targets): two columns.
-    let target_rows = [224, 246, 268, 290];
+    let target_rows = [188, 207, 226, 245];
     let left = [
         ui.chk_file_cache,
         ui.chk_ws_target,
@@ -1214,23 +1239,23 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     ];
     let right = [ui.chk_combine, ui.chk_standby_list, ui.chk_modified];
     for (i, y) in target_rows.into_iter().enumerate() {
-        place_rect(left[i], 28, y, 180, 20, dpi);
+        place_rect(left[i], 24, y, 164, 18, dpi);
         if let Some(&hwnd) = right.get(i) {
-            place_rect(hwnd, 220, y, 192, 20, dpi);
+            place_rect(hwnd, 194, y, 170, 18, dpi);
         }
     }
-    place_rect(ui.lbl_targets_note, 28, 312, 384, 16, dpi);
+    place_rect(ui.lbl_targets_note, 24, 266, 352, 14, dpi);
 
     // Group 3 (general).
-    place_rect(ui.lbl_tray_click, 28, 362, 124, 18, dpi);
-    move_control(ui.cmb_tray_click, 154, 359, 136, combo_h, dpi);
-    place_rect(ui.chk_autostart, 28, 384, 384, 20, dpi);
-    place_rect(ui.chk_auto_update, 28, 406, 384, 20, dpi);
-    place_rect(ui.chk_hotkey, 28, 428, 384, 20, dpi);
-    place_rect(ui.lbl_version, 28, 454, 110, 18, dpi);
-    place_rect(ui.btn_defaults, 180, 448, 88, 28, dpi);
-    place_rect(ui.btn_update, 276, 448, 134, 28, dpi);
-    place_rect(ui.lbl_update_status, 28, 480, 384, 18, dpi);
+    place_rect(ui.lbl_tray_click, 24, 304, 112, 16, dpi);
+    move_control(ui.cmb_tray_click, 140, 301, 130, combo_h, dpi);
+    place_rect(ui.chk_autostart, 24, 323, 352, 18, dpi);
+    place_rect(ui.chk_auto_update, 24, 342, 352, 18, dpi);
+    place_rect(ui.chk_hotkey, 24, 361, 352, 18, dpi);
+    place_rect(ui.lbl_version, 24, 385, 100, 16, dpi);
+    place_rect(ui.btn_defaults, 150, 381, 80, 24, dpi);
+    place_rect(ui.btn_update, 238, 381, 124, 24, dpi);
+    place_rect(ui.lbl_update_status, 24, 409, 352, 16, dpi);
 
     unsafe {
         let _ = InvalidateRect(Some(ui.meter), None, false);

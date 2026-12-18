@@ -88,9 +88,9 @@ pub fn parse_longitude(text: &str) -> Option<f64> {
     parse_coordinate(text).filter(|v| (-180.0..=180.0).contains(v))
 }
 
-/// ListView column widths (logical: 112/68/70/120 = 370) scaled for DPI.
+/// ListView column widths (logical: 96/64/58/116 = 334) scaled for DPI.
 pub fn history_column_widths(dpi: u32) -> [i32; 4] {
-    [112, 68, 70, 120].map(|w| scale_logical(w, dpi))
+    [96, 64, 58, 116].map(|w| scale_logical(w, dpi))
 }
 
 #[cfg(test)]
@@ -112,11 +112,11 @@ mod tests {
     #[test]
     fn history_column_widths_scale_with_dpi_and_fit_client() {
         let w96 = history_column_widths(96);
-        assert_eq!(w96, [112, 68, 70, 120]);
+        assert_eq!(w96, [96, 64, 58, 116]);
         let w120 = history_column_widths(120);
-        assert_eq!(w120, [140, 85, 88, 150]);
-        assert!(w96.iter().sum::<i32>() <= 400 - 20);
-        assert!(w120.iter().sum::<i32>() <= scale_logical(400, 120) - 25);
+        assert_eq!(w120, [120, 80, 73, 145]);
+        assert!(w96.iter().sum::<i32>() <= 360 - 20);
+        assert!(w120.iter().sum::<i32>() <= scale_logical(360, 120) - 25);
     }
 
     #[test]
