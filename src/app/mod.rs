@@ -15,7 +15,7 @@ use window::confirm;
 pub use window::run;
 
 use crate::cleaner::{self, CleanKind};
-use crate::config::{self, Config};
+use crate::config::{self, Config, TrayClickAction};
 use crate::history::{self, CleanHistory};
 use crate::log;
 use crate::memory::Sampler;
@@ -92,6 +92,22 @@ impl AppArgs {
             i += 1;
         }
         out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayClickBehavior {
+    Clean,
+    ShowWindow,
+    Ignore,
+}
+
+pub fn tray_click_behavior(action: TrayClickAction, targets_enabled: bool) -> TrayClickBehavior {
+    match (action, targets_enabled) {
+        (TrayClickAction::Clean, true) => TrayClickBehavior::Clean,
+        (TrayClickAction::Clean, false) => TrayClickBehavior::ShowWindow,
+        (TrayClickAction::OpenWindow, _) => TrayClickBehavior::ShowWindow,
+        (TrayClickAction::Nothing, _) => TrayClickBehavior::Ignore,
     }
 }
 
@@ -181,7 +197,7 @@ impl App {
             .clone();
         self.ui.apply_config(&cfg);
         self.ui.update_update_state(&UpdateState::Idle);
-        self.ui.set_tray_hint(cfg.general.clean_on_tray_click);
+        self.ui.set_tray_hint(cfg.general.tray_click_action);
 
         let dpi = ui::get_dpi(self.hwnd);
         ui::layout(&mut self.ui, dpi);
@@ -244,10 +260,10 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if cfg.general.clean_on_tray_click && cfg.targets.any_enabled() {
-            self.request_clean();
-        } else {
-            self.show_window();
+        match tray_click_behavior(cfg.general.tray_click_action, cfg.targets.any_enabled()) {
+            TrayClickBehavior::Clean => self.request_clean(),
+            TrayClickBehavior::ShowWindow => self.show_window(),
+            TrayClickBehavior::Ignore => {}
         }
     }
 
@@ -280,6 +296,10 @@ impl App {
             return;
         }
         let _ = self.shared.request_manual_clean();
+    }
+
+    pub fn request_cache_purge(&mut self) {
+        let _ = self.shared.request_clean_kind(CleanKind::CachePurge);
     }
 
     pub fn open_data_folder(&mut self) {
@@ -491,11 +511,11 @@ impl App {
             self.notify_config_save_failure(&err);
             self.ui.apply_config(&previous);
             self.ui.apply_enabled(&previous, self.cleaning);
-            self.ui.set_tray_hint(previous.general.clean_on_tray_click);
+            self.ui.set_tray_hint(previous.general.tray_click_action);
             return false;
         }
         self.ui.apply_enabled(&candidate, self.cleaning);
-        self.ui.set_tray_hint(candidate.general.clean_on_tray_click);
+        self.ui.set_tray_hint(candidate.general.tray_click_action);
         true
     }
 
@@ -515,7 +535,7 @@ impl App {
         }
         self.ui.apply_config(&candidate);
         self.ui.apply_enabled(&candidate, self.cleaning);
-        self.ui.set_tray_hint(candidate.general.clean_on_tray_click);
+        self.ui.set_tray_hint(candidate.general.tray_click_action);
     }
 
     fn notify_config_save_failure(&mut self, err: &str) {
@@ -715,10 +735,11 @@ impl App {
                     self.update_config(|c| c.targets.modified_page_list = v);
                 }
             }
-            ui::ID_CHK_TRAY_CLICK => {
-                if code == BN_CLICKED {
-                    let v = ui::is_checked(self.ui.chk_tray_click);
-                    self.update_config(|c| c.general.clean_on_tray_click = v);
+            ui::ID_CMB_TRAY_CLICK => {
+                if code == CBN_SELCHANGE
+                    && let Some(action) = self.ui.selected_tray_click_action()
+                {
+                    self.update_config(|c| c.general.tray_click_action = action);
                 }
             }
             ui::ID_CHK_AUTOSTART => {
@@ -974,12 +995,40 @@ mod tests {
     fn restored_defaults_keep_only_autostart_setting() {
         let cfg = restored_defaults(true);
         assert!(cfg.general.run_at_startup);
-        assert!(cfg.general.clean_on_tray_click);
+        assert_eq!(
+            cfg.general.tray_click_action,
+            crate::config::TrayClickAction::Clean
+        );
         assert!(cfg.general.auto_check_updates);
         assert_eq!(cfg.auto_clean, crate::config::AutoCleanConfig::default());
         assert_eq!(cfg.targets, crate::config::TargetConfig::default());
 
         let cfg = restored_defaults(false);
         assert!(!cfg.general.run_at_startup);
+    }
+
+    #[test]
+    fn tray_click_behavior_maps_action_and_targets() {
+        use crate::config::TrayClickAction;
+        assert_eq!(
+            tray_click_behavior(TrayClickAction::Clean, true),
+            TrayClickBehavior::Clean
+        );
+        assert_eq!(
+            tray_click_behavior(TrayClickAction::Clean, false),
+            TrayClickBehavior::ShowWindow
+        );
+        assert_eq!(
+            tray_click_behavior(TrayClickAction::OpenWindow, true),
+            TrayClickBehavior::ShowWindow
+        );
+        assert_eq!(
+            tray_click_behavior(TrayClickAction::OpenWindow, false),
+            TrayClickBehavior::ShowWindow
+        );
+        assert_eq!(
+            tray_click_behavior(TrayClickAction::Nothing, true),
+            TrayClickBehavior::Ignore
+        );
     }
 }

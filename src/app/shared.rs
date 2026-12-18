@@ -78,18 +78,20 @@ impl Shared {
         }
     }
 
-    /// Queue a manual full clean. Returns false when one is already queued/running.
-    pub fn request_manual_clean(&self) -> bool {
+    /// Queue a manual clean of the given kind. Returns false when one is already queued/running.
+    pub fn request_clean_kind(&self, kind: CleanKind) -> bool {
         let mut pending = self.clean_request.lock().unwrap_or_else(|e| e.into_inner());
         if pending.is_some() || self.cleaning.load(Ordering::SeqCst) {
             return false;
         }
-        *pending = Some(CleanRequest {
-            kind: CleanKind::Full,
-            manual: true,
-        });
+        *pending = Some(CleanRequest { kind, manual: true });
         self.clean_cv.notify_one();
         true
+    }
+
+    /// Queue a manual full clean. Returns false when one is already queued/running.
+    pub fn request_manual_clean(&self) -> bool {
+        self.request_clean_kind(CleanKind::Full)
     }
 
     pub fn take_clean_request(&self) -> Option<CleanRequest> {
@@ -476,7 +478,7 @@ mod tests {
         let mut candidate = previous.clone();
         candidate.auto_clean.interval_enabled = true;
         candidate.auto_clean.interval_minutes = 60;
-        candidate.general.clean_on_tray_click = false;
+        candidate.general.tray_click_action = crate::config::TrayClickAction::Nothing;
 
         let result = commit_config(&shared, &candidate, Err("디스크 가득 참".into()));
         assert_eq!(result, Err("디스크 가득 참".into()));
@@ -510,5 +512,26 @@ mod tests {
         let shared = Shared::new(Config::default());
         shared.cleaning.store(true, Ordering::SeqCst);
         assert!(!shared.request_manual_clean());
+    }
+
+    #[test]
+    fn request_clean_kind_queues_cache_purge_through_same_gate() {
+        let shared = Shared::new(Config::default());
+        assert!(shared.request_clean_kind(CleanKind::CachePurge));
+        assert!(!shared.request_clean_kind(CleanKind::Full));
+        assert!(!shared.request_manual_clean());
+        let req = shared.take_clean_request().expect("cache request queued");
+        assert_eq!(
+            req,
+            CleanRequest {
+                kind: CleanKind::CachePurge,
+                manual: true
+            }
+        );
+        assert!(shared.cleaning.load(Ordering::SeqCst));
+        assert!(shared.take_clean_request().is_none());
+        assert!(!shared.request_clean_kind(CleanKind::CachePurge));
+        shared.cleaning.store(false, Ordering::SeqCst);
+        assert!(shared.request_clean_kind(CleanKind::CachePurge));
     }
 }

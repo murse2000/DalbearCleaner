@@ -90,22 +90,71 @@ impl TargetConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayClickAction {
+    #[default]
+    Clean,
+    OpenWindow,
+    Nothing,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "GeneralConfigRaw")]
 pub struct GeneralConfig {
     pub run_at_startup: bool,
-    pub clean_on_tray_click: bool,
     pub auto_check_updates: bool,
     pub hotkey_enabled: bool,
+    pub tray_click_action: TrayClickAction,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct GeneralConfigRaw {
+    run_at_startup: bool,
+    clean_on_tray_click: Option<bool>,
+    auto_check_updates: bool,
+    hotkey_enabled: bool,
+    tray_click_action: Option<TrayClickAction>,
+}
+
+impl Default for GeneralConfigRaw {
+    fn default() -> Self {
+        Self {
+            run_at_startup: false,
+            clean_on_tray_click: None,
+            auto_check_updates: true,
+            hotkey_enabled: false,
+            tray_click_action: None,
+        }
+    }
+}
+
+impl From<GeneralConfigRaw> for GeneralConfig {
+    fn from(raw: GeneralConfigRaw) -> Self {
+        let tray_click_action = raw.tray_click_action.unwrap_or({
+            if raw.clean_on_tray_click == Some(false) {
+                TrayClickAction::OpenWindow
+            } else {
+                TrayClickAction::Clean
+            }
+        });
+        Self {
+            run_at_startup: raw.run_at_startup,
+            auto_check_updates: raw.auto_check_updates,
+            hotkey_enabled: raw.hotkey_enabled,
+            tray_click_action,
+        }
+    }
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             run_at_startup: false,
-            clean_on_tray_click: true,
             auto_check_updates: true,
             hotkey_enabled: false,
+            tray_click_action: TrayClickAction::Clean,
         }
     }
 }
@@ -208,7 +257,7 @@ mod tests {
         assert!(c.targets.any_enabled());
 
         assert!(!c.general.run_at_startup);
-        assert!(c.general.clean_on_tray_click);
+        assert_eq!(c.general.tray_click_action, TrayClickAction::Clean);
         assert!(c.general.auto_check_updates);
         assert!(!c.general.hotkey_enabled);
     }
@@ -222,20 +271,53 @@ mod tests {
     }
 
     #[test]
+    fn tray_click_action_defaults_and_migrates_legacy_bool() {
+        assert_eq!(
+            Config::default().general.tray_click_action,
+            TrayClickAction::Clean
+        );
+        let legacy_false: Config =
+            serde_json::from_str(r#"{"general":{"clean_on_tray_click":false}}"#).unwrap();
+        assert_eq!(
+            legacy_false.general.tray_click_action,
+            TrayClickAction::OpenWindow
+        );
+        let legacy_true: Config =
+            serde_json::from_str(r#"{"general":{"clean_on_tray_click":true}}"#).unwrap();
+        assert_eq!(
+            legacy_true.general.tray_click_action,
+            TrayClickAction::Clean
+        );
+        let new_none: Config =
+            serde_json::from_str(r#"{"general":{"tray_click_action":"nothing"}}"#).unwrap();
+        assert_eq!(new_none.general.tray_click_action, TrayClickAction::Nothing);
+        let both: Config = serde_json::from_str(
+            r#"{"general":{"clean_on_tray_click":false,"tray_click_action":"clean"}}"#,
+        )
+        .unwrap();
+        assert_eq!(both.general.tray_click_action, TrayClickAction::Clean);
+        let mut roundtrip = Config::default();
+        roundtrip.general.tray_click_action = TrayClickAction::Nothing;
+        let text = serde_json::to_string(&roundtrip).unwrap();
+        assert!(!text.contains("clean_on_tray_click"));
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), roundtrip);
+    }
+
+    #[test]
     fn json_roundtrip_and_partial_file() {
         let mut c = Config::default();
         c.auto_clean.physical_percent_enabled = true;
         c.targets.standby_list = true;
-        c.general.clean_on_tray_click = false;
+        c.general.tray_click_action = TrayClickAction::OpenWindow;
         let text = serde_json::to_string(&c).unwrap();
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(c, back);
 
         // Missing fields fall back to defaults, unknown fields are ignored.
         let partial: Config =
-            serde_json::from_str(r#"{"general":{"clean_on_tray_click":false},"mystery":1}"#)
+            serde_json::from_str(r#"{"general":{"tray_click_action":"nothing"},"mystery":1}"#)
                 .unwrap();
-        assert!(!partial.general.clean_on_tray_click);
+        assert_eq!(partial.general.tray_click_action, TrayClickAction::Nothing);
         assert!(partial.targets.working_set);
         assert!(partial.general.auto_check_updates);
     }

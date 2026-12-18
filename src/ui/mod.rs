@@ -18,7 +18,7 @@ use meter::meter_wndproc;
 
 use crate::app::App;
 use crate::config::{
-    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, PERCENT_OPTIONS,
+    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, PERCENT_OPTIONS, TrayClickAction,
 };
 use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
@@ -108,13 +108,12 @@ pub const ID_CHK_COMBINE: usize = 304;
 pub const ID_CHK_STANDBY_LIST: usize = 305;
 pub const ID_CHK_MODIFIED: usize = 306;
 
-pub const ID_CHK_TRAY_CLICK: usize = 400;
+pub const ID_CMB_TRAY_CLICK: usize = 405;
 pub const ID_CHK_AUTOSTART: usize = 401;
 pub const ID_CHK_AUTO_UPDATE: usize = 402;
 pub const ID_BTN_UPDATE: usize = 403;
 pub const ID_BTN_DEFAULTS: usize = 404;
 pub const ID_CHK_HOTKEY: usize = 406;
-pub const ID_CMB_TRAY_CLICK: usize = 405;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -226,7 +225,8 @@ pub struct Ui {
     pub chk_modified: HWND,
     lbl_targets_note: HWND,
 
-    pub chk_tray_click: HWND,
+    lbl_tray_click: HWND,
+    cmb_tray_click: HWND,
     pub chk_autostart: HWND,
     pub chk_auto_update: HWND,
     pub chk_hotkey: HWND,
@@ -340,6 +340,10 @@ pub fn create(parent: HWND) -> Ui {
         .map(|v| format!("{v} MB"))
         .collect();
     let free_max_items: Vec<String> = FREE_MAX_OPTIONS.iter().map(|v| format!("{v} MB")).collect();
+    let tray_click_items: Vec<String> = ["바로 정리", "창 열기", "아무 동작 안 함"]
+        .into_iter()
+        .map(String::from)
+        .collect();
 
     let meter = unsafe {
         CreateWindowExW(
@@ -409,7 +413,12 @@ pub fn create(parent: HWND) -> Ui {
         ],
         btn_clean: make_button(parent, "정리하기", ID_BTN_CLEAN, hinst, false),
         last_report: make_label(parent, "아직 정리 기록이 없습니다", SS_CENTER, hinst),
-        tray_hint: make_label(parent, tray_hint_text(true), SS_CENTER, hinst),
+        tray_hint: make_label(
+            parent,
+            tray_hint_text(TrayClickAction::Clean),
+            SS_CENTER,
+            hinst,
+        ),
         footer_hint: make_label(
             parent,
             "메모리 사용량은 1초마다 갱신됩니다.",
@@ -460,12 +469,8 @@ pub fn create(parent: HWND) -> Ui {
             hinst,
         ),
 
-        chk_tray_click: make_checkbox(
-            parent,
-            "트레이 아이콘 클릭 시 바로 정리",
-            ID_CHK_TRAY_CLICK,
-            hinst,
-        ),
+        lbl_tray_click: make_label(parent, "트레이 아이콘 클릭 시", SS_LEFT, hinst),
+        cmb_tray_click: make_combo(parent, ID_CMB_TRAY_CLICK, &tray_click_items, hinst),
         chk_autostart: make_checkbox(parent, "Windows 시작 시 실행", ID_CHK_AUTOSTART, hinst),
         chk_auto_update: make_checkbox(parent, "업데이트 자동 확인", ID_CHK_AUTO_UPDATE, hinst),
         chk_hotkey: make_checkbox(
@@ -527,7 +532,6 @@ impl Ui {
                 self.chk_combine,
                 self.chk_standby_list,
                 self.chk_modified,
-                self.chk_tray_click,
                 self.chk_autostart,
                 self.chk_auto_update,
                 self.chk_hotkey,
@@ -541,6 +545,7 @@ impl Ui {
                 self.cmb_interval,
                 self.cmb_cache_min,
                 self.cmb_free_max,
+                self.cmb_tray_click,
             ] {
                 set_font(cmb, self.fonts.body);
             }
@@ -551,6 +556,7 @@ impl Ui {
                 self.lbl_interval_suffix,
                 self.lbl_cache_prefix,
                 self.lbl_cache_mid,
+                self.lbl_tray_click,
             ] {
                 set_font(label, self.fonts.body);
             }
@@ -591,7 +597,7 @@ impl Ui {
         set_check(self.chk_modified, t.modified_page_list);
 
         let g = &cfg.general;
-        set_check(self.chk_tray_click, g.clean_on_tray_click);
+        self.set_tray_click_action(g.tray_click_action);
         set_check(self.chk_autostart, g.run_at_startup);
         set_check(self.chk_auto_update, g.auto_check_updates);
         set_check(self.chk_hotkey, g.hotkey_enabled);
@@ -683,8 +689,29 @@ impl Ui {
         set_text(self.last_report, text);
     }
 
-    pub fn set_tray_hint(&self, clean_on_tray_click: bool) {
-        set_text(self.tray_hint, tray_hint_text(clean_on_tray_click));
+    pub fn set_tray_hint(&self, action: TrayClickAction) {
+        set_text(self.tray_hint, tray_hint_text(action));
+    }
+
+    pub fn set_tray_click_action(&self, action: TrayClickAction) {
+        let index = match action {
+            TrayClickAction::Clean => 0,
+            TrayClickAction::OpenWindow => 1,
+            TrayClickAction::Nothing => 2,
+        };
+        unsafe {
+            SendMessageW(self.cmb_tray_click, CB_SETCURSEL, Some(WPARAM(index)), None);
+        }
+    }
+
+    pub fn selected_tray_click_action(&self) -> Option<TrayClickAction> {
+        let index = unsafe { SendMessageW(self.cmb_tray_click, CB_GETCURSEL, None, None).0 };
+        match index {
+            0 => Some(TrayClickAction::Clean),
+            1 => Some(TrayClickAction::OpenWindow),
+            2 => Some(TrayClickAction::Nothing),
+            _ => None,
+        }
     }
 
     pub fn set_history_clear_enabled(&self, enabled: bool) {
@@ -792,7 +819,8 @@ impl Ui {
             self.chk_standby_list,
             self.chk_modified,
             self.lbl_targets_note,
-            self.chk_tray_click,
+            self.lbl_tray_click,
+            self.cmb_tray_click,
             self.chk_autostart,
             self.chk_auto_update,
             self.chk_hotkey,
@@ -927,7 +955,8 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.lbl_targets_note, 28, 360, 424, 18, dpi);
 
     // Group 3 (general).
-    place_rect(ui.chk_tray_click, 28, 414, 420, 22, dpi);
+    place_rect(ui.lbl_tray_click, 28, 415, 150, 20, dpi);
+    move_control(ui.cmb_tray_click, 182, 412, 160, combo_h, dpi);
     place_rect(ui.chk_autostart, 28, 438, 420, 22, dpi);
     place_rect(ui.chk_auto_update, 28, 462, 420, 22, dpi);
     place_rect(ui.chk_hotkey, 28, 486, 420, 22, dpi);

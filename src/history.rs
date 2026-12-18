@@ -76,7 +76,8 @@ pub fn record_from_report(report: &CleanReport, manual: bool, time: String) -> C
 
 pub fn row_cells(record: &CleanRecord) -> [String; 4] {
     let kind = match (record.manual, record.kind) {
-        (true, _) => "수동",
+        (true, RecordKind::CachePurge) => "수동 캐시",
+        (true, RecordKind::Full) => "수동",
         (false, RecordKind::CachePurge) => "자동 캐시",
         (false, RecordKind::Full) => "자동",
     };
@@ -233,6 +234,17 @@ mod tests {
                 "2026-12-17 14:04".to_string(),
                 "자동 캐시".to_string(),
                 "512 KB".to_string(),
+                "성공 1개".to_string()
+            ]
+        );
+
+        let manual_cache = record("2026-12-17 14:06", true, RecordKind::CachePurge, 256 * 1024);
+        assert_eq!(
+            row_cells(&manual_cache),
+            [
+                "2026-12-17 14:06".to_string(),
+                "수동 캐시".to_string(),
+                "256 KB".to_string(),
                 "성공 1개".to_string()
             ]
         );

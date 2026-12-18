@@ -1,6 +1,7 @@
 //! Pure UI formatting and layout helpers.
 
-use crate::cleaner::CleanReport;
+use crate::cleaner::{CleanKind, CleanReport};
+use crate::config::TrayClickAction;
 use crate::memory::Metrics;
 use crate::util::{MIB, format_freed_phrase, format_mb, format_percent};
 
@@ -54,21 +55,22 @@ pub fn format_last_report(manual: bool, time: &str, report: &CleanReport) -> Str
 
 /// Completion balloon text for a manual clean, including failed targets.
 pub fn manual_clean_balloon_text(report: &CleanReport) -> String {
-    let mut text = format!(
-        "메모리 정리 완료 · {}",
-        format_freed_phrase(report.freed_bytes)
-    );
+    let prefix = match report.kind {
+        CleanKind::Full => "메모리 정리 완료",
+        CleanKind::CachePurge => "스탠바이 캐시 비우기 완료",
+    };
+    let mut text = format!("{prefix} · {}", format_freed_phrase(report.freed_bytes));
     if report.any_failed() {
         text.push_str(&format!("\n일부 항목 실패: {}", report.failed.join(", ")));
     }
     text
 }
 
-pub fn tray_hint_text(clean_on_tray_click: bool) -> &'static str {
-    if clean_on_tray_click {
-        "트레이 아이콘을 클릭하면 바로 메모리를 정리합니다."
-    } else {
-        "트레이 아이콘을 클릭하면 이 창을 엽니다."
+pub fn tray_hint_text(action: TrayClickAction) -> &'static str {
+    match action {
+        TrayClickAction::Clean => "트레이 아이콘을 클릭하면 바로 메모리를 정리합니다.",
+        TrayClickAction::OpenWindow => "트레이 아이콘을 클릭하면 이 창을 엽니다.",
+        TrayClickAction::Nothing => "트레이 아이콘 클릭 동작이 꺼져 있습니다.",
     }
 }
 
@@ -123,6 +125,26 @@ mod tests {
         assert_eq!(
             manual_clean_balloon_text(&partial),
             "메모리 정리 완료 · 128 MB 확보\n일부 항목 실패: 파일 캐시, 레지스트리 캐시"
+        );
+
+        let cache_ok = CleanReport {
+            kind: CleanKind::CachePurge,
+            freed_bytes: 512 * 1024,
+            duration_ms: 1,
+            succeeded: vec!["스탠바이 목록(캐시)"],
+            failed: vec![],
+        };
+        assert_eq!(
+            manual_clean_balloon_text(&cache_ok),
+            "스탠바이 캐시 비우기 완료 · 512 KB 확보"
+        );
+        let cache_failed = CleanReport {
+            failed: vec!["스탠바이 목록(캐시)"],
+            ..cache_ok
+        };
+        assert_eq!(
+            manual_clean_balloon_text(&cache_failed),
+            "스탠바이 캐시 비우기 완료 · 512 KB 확보\n일부 항목 실패: 스탠바이 목록(캐시)"
         );
     }
 
@@ -184,7 +206,8 @@ mod tests {
 
     #[test]
     fn tray_hint_follows_tray_click_setting() {
-        assert!(tray_hint_text(true).contains("바로"));
-        assert!(tray_hint_text(false).contains("창"));
+        assert!(tray_hint_text(TrayClickAction::Clean).contains("바로"));
+        assert!(tray_hint_text(TrayClickAction::OpenWindow).contains("창"));
+        assert!(tray_hint_text(TrayClickAction::Nothing).contains("꺼져"));
     }
 }

@@ -56,6 +56,7 @@ pub enum TrayCommand {
     Exit = 6,
     ToggleAutoPause = 7,
     OpenDataFolder = 8,
+    PurgeCache = 9,
 }
 
 impl TrayCommand {
@@ -69,6 +70,7 @@ impl TrayCommand {
             6 => Some(Self::Exit),
             7 => Some(Self::ToggleAutoPause),
             8 => Some(Self::OpenDataFolder),
+            9 => Some(Self::PurgeCache),
             _ => None,
         }
     }
@@ -279,6 +281,17 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             TrayCommand::CleanNow as usize,
             w!("지금 정리"),
         );
+        let cache_flags = if app.cleaning_in_progress() {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            cache_flags,
+            TrayCommand::PurgeCache as usize,
+            w!("스탠바이 캐시 비우기"),
+        );
         let pause_flags = if app.shared.is_auto_paused() {
             MF_STRING | MF_CHECKED
         } else {
@@ -369,6 +382,7 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
         match TrayCommand::from_id(chosen.0 as u32) {
             Some(TrayCommand::Open) => app.show_window(),
             Some(TrayCommand::CleanNow) => app.request_clean(),
+            Some(TrayCommand::PurgeCache) => app.request_cache_purge(),
             Some(TrayCommand::ToggleAutoPause) => app.toggle_auto_pause(),
             Some(TrayCommand::InstallUpdate) => app.confirm_install_update(),
             Some(TrayCommand::CheckUpdate) => app.request_update_check_manual(),
