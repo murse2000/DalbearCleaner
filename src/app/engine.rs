@@ -12,6 +12,71 @@ pub(super) fn spawn_engine(shared: Arc<Shared>) {
     }
 }
 
+struct NightColorRuntime {
+    target: Option<u32>,
+    last_apply: Option<Instant>,
+    error_logged: bool,
+}
+
+impl NightColorRuntime {
+    fn new() -> Self {
+        Self {
+            target: None,
+            last_apply: None,
+            error_logged: false,
+        }
+    }
+
+    fn tick(&mut self, shared: &Shared, cfg: &crate::config::NightColorConfig, now_minutes: f64) {
+        let target = crate::night_color::target_kelvin(cfg, now_minutes)
+            .map(|kelvin| kelvin.round().clamp(0.0, crate::night_color::DAY_KELVIN) as u32)
+            .filter(|&kelvin| kelvin < crate::night_color::DAY_KELVIN as u32);
+        let mut gamma = shared.night_color.lock().unwrap_or_else(|e| e.into_inner());
+        match target {
+            Some(kelvin) => {
+                let due = self.target != Some(kelvin)
+                    || self
+                        .last_apply
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                if !due {
+                    return;
+                }
+                if shared.shutdown.load(Ordering::SeqCst) {
+                    gamma.restore();
+                    self.target = None;
+                    self.last_apply = None;
+                    self.error_logged = false;
+                    return;
+                }
+                match gamma.apply_kelvin(kelvin as f64) {
+                    Ok(()) => {
+                        if self.error_logged {
+                            log::info("야간 색온도 적용 재개");
+                        }
+                        self.error_logged = false;
+                    }
+                    Err(err) => {
+                        if !self.error_logged {
+                            log::warn(&format!("야간 색온도 적용 실패: {err}"));
+                            self.error_logged = true;
+                        }
+                    }
+                }
+                self.target = Some(kelvin);
+                self.last_apply = Some(Instant::now());
+            }
+            None => {
+                if gamma.is_active() || self.target.is_some() {
+                    gamma.restore();
+                }
+                self.target = None;
+                self.last_apply = None;
+                self.error_logged = false;
+            }
+        }
+    }
+}
+
 fn engine_loop(shared: Arc<Shared>) {
     let start = Instant::now();
     let mut sampler = Sampler::new();
@@ -19,6 +84,7 @@ fn engine_loop(shared: Arc<Shared>) {
     let mut sched = SchedulerState::new(0);
     let mut next_tick = Instant::now();
     let mut last_auto_check: Option<u64> = None;
+    let mut night = NightColorRuntime::new();
 
     loop {
         if shared.shutdown.load(Ordering::SeqCst) {
@@ -65,6 +131,11 @@ fn engine_loop(shared: Arc<Shared>) {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let now_secs = start.elapsed().as_secs();
+            night.tick(
+                &shared,
+                &cfg.night_color,
+                crate::util::local_minutes_of_day(),
+            );
 
             let auto_relevant = cfg.auto_clean.physical_percent_enabled
                 || cfg.auto_clean.pagefile_percent_enabled
@@ -129,6 +200,7 @@ fn engine_loop(shared: Arc<Shared>) {
         };
         drop(guard);
     }
+    shared.restore_night_color();
 }
 
 fn run_clean(

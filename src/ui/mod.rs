@@ -18,7 +18,8 @@ use meter::meter_wndproc;
 
 use crate::app::App;
 use crate::config::{
-    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, PERCENT_OPTIONS, TrayClickAction,
+    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, NIGHT_HOUR_OPTIONS,
+    NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS, PERCENT_OPTIONS, TrayClickAction,
 };
 use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
@@ -86,6 +87,7 @@ pub const ID_NAV_HISTORY: usize = 104;
 const ID_HISTORY_LIST: usize = 105;
 pub const ID_BTN_HISTORY_CLEAR: usize = 106;
 const ID_TREND: usize = 107;
+pub const ID_NAV_NIGHT: usize = 108;
 
 pub const ID_CHK_PHYSICAL: usize = 200;
 pub const ID_CMB_PHYSICAL: usize = 201;
@@ -115,11 +117,18 @@ pub const ID_BTN_UPDATE: usize = 403;
 pub const ID_BTN_DEFAULTS: usize = 404;
 pub const ID_CHK_HOTKEY: usize = 406;
 
+pub const ID_CHK_NIGHT_ENABLED: usize = 500;
+pub const ID_CMB_NIGHT_KELVIN: usize = 501;
+pub const ID_CMB_NIGHT_START: usize = 502;
+pub const ID_CMB_NIGHT_END: usize = 503;
+pub const ID_CMB_NIGHT_TRANSITION: usize = 504;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
     Home,
     History,
+    Night,
     Settings,
 }
 
@@ -175,6 +184,7 @@ pub struct Ui {
 
     pub nav_home: HWND,
     pub nav_history: HWND,
+    pub nav_night: HWND,
     pub nav_settings: HWND,
 
     history_summary: HWND,
@@ -192,6 +202,21 @@ pub struct Ui {
     tray_hint: HWND,
     footer_hint: HWND,
     pause_label: HWND,
+
+    night_heading: HWND,
+    grp_night: HWND,
+    pub chk_night_enabled: HWND,
+    lbl_night_kelvin: HWND,
+    cmb_night_kelvin: HWND,
+    lbl_night_start: HWND,
+    cmb_night_start: HWND,
+    lbl_night_end: HWND,
+    cmb_night_end: HWND,
+    lbl_night_transition: HWND,
+    cmb_night_transition: HWND,
+    lbl_night_note: HWND,
+    lbl_night_note2: HWND,
+    lbl_night_note3: HWND,
 
     grp_auto: HWND,
     grp_targets: HWND,
@@ -344,6 +369,24 @@ pub fn create(parent: HWND) -> Ui {
         .into_iter()
         .map(String::from)
         .collect();
+    let night_kelvin_items: Vec<String> = NIGHT_KELVIN_OPTIONS
+        .iter()
+        .map(|v| format!("{v}K"))
+        .collect();
+    let night_hour_items: Vec<String> = NIGHT_HOUR_OPTIONS
+        .iter()
+        .map(|m| format!("{:02}:{:02}", m / 60, m % 60))
+        .collect();
+    let night_transition_items: Vec<String> = NIGHT_TRANSITION_OPTIONS
+        .iter()
+        .map(|m| {
+            if *m == 0 {
+                "없음".to_string()
+            } else {
+                format!("{m}분")
+            }
+        })
+        .collect();
 
     let meter = unsafe {
         CreateWindowExW(
@@ -389,6 +432,7 @@ pub fn create(parent: HWND) -> Ui {
 
         nav_home: make_button(parent, "홈", ID_NAV_HOME, hinst, true),
         nav_history: make_button(parent, "기록", ID_NAV_HISTORY, hinst, true),
+        nav_night: make_button(parent, "야간", ID_NAV_NIGHT, hinst, true),
         nav_settings: make_button(parent, "설정", ID_NAV_SETTINGS, hinst, true),
 
         history_summary: make_label(parent, "정리 기록이 아직 없습니다", SS_CENTER, hinst),
@@ -426,6 +470,46 @@ pub fn create(parent: HWND) -> Ui {
             hinst,
         ),
         pause_label: make_label(parent, "", SS_CENTER, hinst),
+
+        night_heading: make_label(parent, "야간 색온도", SS_LEFT, hinst),
+        grp_night: make_group(parent, "시간 기반 색온도", hinst),
+        chk_night_enabled: make_checkbox(
+            parent,
+            "야간 색온도 자동 조절 사용",
+            ID_CHK_NIGHT_ENABLED,
+            hinst,
+        ),
+        lbl_night_kelvin: make_label(parent, "야간 색온도", SS_LEFT, hinst),
+        cmb_night_kelvin: make_combo(parent, ID_CMB_NIGHT_KELVIN, &night_kelvin_items, hinst),
+        lbl_night_start: make_label(parent, "시작 시각", SS_LEFT, hinst),
+        cmb_night_start: make_combo(parent, ID_CMB_NIGHT_START, &night_hour_items, hinst),
+        lbl_night_end: make_label(parent, "종료 시각", SS_LEFT, hinst),
+        cmb_night_end: make_combo(parent, ID_CMB_NIGHT_END, &night_hour_items, hinst),
+        lbl_night_transition: make_label(parent, "전환 시간", SS_LEFT, hinst),
+        cmb_night_transition: make_combo(
+            parent,
+            ID_CMB_NIGHT_TRANSITION,
+            &night_transition_items,
+            hinst,
+        ),
+        lbl_night_note: make_label(
+            parent,
+            "시작 시각부터 전환 시간 동안 목표 색온도로 서서히 변하고, 종료 시각 전 전환 시간 동안 낮 색온도로 돌아옵니다.\n자정을 넘기는 일정(예: 19:00–07:00)도 지원하며, 시작과 종료가 같으면 항상 적용합니다.",
+            SS_LEFT,
+            hinst,
+        ),
+        lbl_night_note2: make_label(
+            parent,
+            "숫자가 낮을수록 더 따뜻한 색입니다. 낮 시간대에는 기본 색온도(6500K)를 유지합니다.\n기능을 끄거나 프로그램을 종료하면 원래 화면 색으로 복원됩니다.",
+            SS_LEFT,
+            hinst,
+        ),
+        lbl_night_note3: make_label(
+            parent,
+            "일부 원격 데스크톱·그래픽 드라이버 환경에서는 적용되지 않을 수 있습니다.",
+            SS_LEFT,
+            hinst,
+        ),
 
         grp_auto: make_group(parent, "자동 정리", hinst),
         grp_targets: make_group(parent, "정리 항목", hinst),
@@ -500,6 +584,7 @@ impl Ui {
         unsafe {
             set_font(self.nav_home, self.fonts.nav);
             set_font(self.nav_history, self.fonts.nav);
+            set_font(self.nav_night, self.fonts.nav);
             set_font(self.nav_settings, self.fonts.nav);
             set_font(self.history_summary, self.fonts.body);
             set_font(self.history_list, self.fonts.body);
@@ -514,6 +599,33 @@ impl Ui {
             set_font(self.tray_hint, self.fonts.small);
             set_font(self.footer_hint, self.fonts.small);
             set_font(self.pause_label, self.fonts.small);
+
+            set_font(self.night_heading, self.fonts.title);
+            set_font(self.grp_night, self.fonts.group);
+            set_font(self.chk_night_enabled, self.fonts.body);
+            for cmb in [
+                self.cmb_night_kelvin,
+                self.cmb_night_start,
+                self.cmb_night_end,
+                self.cmb_night_transition,
+            ] {
+                set_font(cmb, self.fonts.body);
+            }
+            for label in [
+                self.lbl_night_kelvin,
+                self.lbl_night_start,
+                self.lbl_night_end,
+                self.lbl_night_transition,
+            ] {
+                set_font(label, self.fonts.body);
+            }
+            for label in [
+                self.lbl_night_note,
+                self.lbl_night_note2,
+                self.lbl_night_note3,
+            ] {
+                set_font(label, self.fonts.small);
+            }
 
             for group in [self.grp_auto, self.grp_targets, self.grp_general] {
                 set_font(group, self.fonts.group);
@@ -601,6 +713,17 @@ impl Ui {
         set_check(self.chk_autostart, g.run_at_startup);
         set_check(self.chk_auto_update, g.auto_check_updates);
         set_check(self.chk_hotkey, g.hotkey_enabled);
+
+        let n = &cfg.night_color;
+        set_check(self.chk_night_enabled, n.enabled);
+        set_combo_by_value(self.cmb_night_kelvin, &NIGHT_KELVIN_OPTIONS, n.night_kelvin);
+        set_combo_by_value(self.cmb_night_start, &NIGHT_HOUR_OPTIONS, n.start_minute);
+        set_combo_by_value(self.cmb_night_end, &NIGHT_HOUR_OPTIONS, n.end_minute);
+        set_combo_by_value(
+            self.cmb_night_transition,
+            &NIGHT_TRANSITION_OPTIONS,
+            n.transition_minutes,
+        );
     }
 
     pub fn apply_enabled(&self, cfg: &Config, cleaning: bool) {
@@ -611,6 +734,11 @@ impl Ui {
         enable_window(self.cmb_interval, a.interval_enabled);
         enable_window(self.cmb_cache_min, a.cache_purge_enabled);
         enable_window(self.cmb_free_max, a.cache_purge_enabled);
+        let night = cfg.night_color.enabled;
+        enable_window(self.cmb_night_kelvin, night);
+        enable_window(self.cmb_night_start, night);
+        enable_window(self.cmb_night_end, night);
+        enable_window(self.cmb_night_transition, night);
         enable_window(self.btn_clean, !cleaning && cfg.targets.any_enabled());
     }
 
@@ -765,10 +893,27 @@ impl Ui {
         combo_selected_value(self.cmb_free_max, &FREE_MAX_OPTIONS)
     }
 
+    pub fn selected_night_kelvin(&self) -> Option<u32> {
+        combo_selected_value(self.cmb_night_kelvin, &NIGHT_KELVIN_OPTIONS)
+    }
+
+    pub fn selected_night_start_minute(&self) -> Option<u32> {
+        combo_selected_value(self.cmb_night_start, &NIGHT_HOUR_OPTIONS)
+    }
+
+    pub fn selected_night_end_minute(&self) -> Option<u32> {
+        combo_selected_value(self.cmb_night_end, &NIGHT_HOUR_OPTIONS)
+    }
+
+    pub fn selected_night_transition_minutes(&self) -> Option<u32> {
+        combo_selected_value(self.cmb_night_transition, &NIGHT_TRANSITION_OPTIONS)
+    }
+
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         let show_home = page == Page::Home;
         let show_history = page == Page::History;
+        let show_night = page == Page::Night;
         let show_settings = page == Page::Settings;
         let home = [
             self.meter,
@@ -793,6 +938,22 @@ impl Ui {
             self.history_summary,
             self.history_list,
             self.btn_history_clear,
+        ];
+        let night_controls = [
+            self.night_heading,
+            self.grp_night,
+            self.chk_night_enabled,
+            self.lbl_night_kelvin,
+            self.cmb_night_kelvin,
+            self.lbl_night_start,
+            self.cmb_night_start,
+            self.lbl_night_end,
+            self.cmb_night_end,
+            self.lbl_night_transition,
+            self.cmb_night_transition,
+            self.lbl_night_note,
+            self.lbl_night_note2,
+            self.lbl_night_note3,
         ];
         let settings = [
             self.grp_auto,
@@ -840,12 +1001,16 @@ impl Ui {
         for hwnd in history_controls {
             show_control(hwnd, show_history);
         }
+        for hwnd in night_controls {
+            show_control(hwnd, show_night);
+        }
         for hwnd in settings {
             show_control(hwnd, show_settings);
         }
         unsafe {
             let _ = InvalidateRect(Some(self.nav_home), None, true);
             let _ = InvalidateRect(Some(self.nav_history), None, true);
+            let _ = InvalidateRect(Some(self.nav_night), None, true);
             let _ = InvalidateRect(Some(self.nav_settings), None, true);
         }
     }
@@ -863,7 +1028,8 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
 
     place_rect(ui.nav_home, 16, 12, 88, 32, dpi);
     place_rect(ui.nav_history, 110, 12, 88, 32, dpi);
-    place_rect(ui.nav_settings, 204, 12, 88, 32, dpi);
+    place_rect(ui.nav_night, 204, 12, 88, 32, dpi);
+    place_rect(ui.nav_settings, 298, 12, 88, 32, dpi);
 
     // Home page.
     place_rect(ui.home_heading, 24, 64, 280, 24, dpi);
@@ -897,6 +1063,22 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
             }
         }
     }
+
+    // Night color page.
+    place_rect(ui.night_heading, 24, 64, 432, 24, dpi);
+    place_rect(ui.grp_night, 16, 96, 448, 360, dpi);
+    place_rect(ui.chk_night_enabled, 28, 122, 424, 22, dpi);
+    place_rect(ui.lbl_night_kelvin, 28, 159, 124, 20, dpi);
+    move_control(ui.cmb_night_kelvin, 160, 155, 140, combo_h, dpi);
+    place_rect(ui.lbl_night_start, 28, 191, 64, 20, dpi);
+    move_control(ui.cmb_night_start, 100, 187, 100, combo_h, dpi);
+    place_rect(ui.lbl_night_end, 236, 191, 64, 20, dpi);
+    move_control(ui.cmb_night_end, 308, 187, 100, combo_h, dpi);
+    place_rect(ui.lbl_night_transition, 28, 223, 100, 20, dpi);
+    move_control(ui.cmb_night_transition, 160, 219, 120, combo_h, dpi);
+    place_rect(ui.lbl_night_note, 28, 256, 424, 38, dpi);
+    place_rect(ui.lbl_night_note2, 28, 304, 424, 38, dpi);
+    place_rect(ui.lbl_night_note3, 28, 352, 424, 38, dpi);
 
     // Settings page: three group boxes.
     place_rect(ui.grp_auto, 16, 62, 448, 174, dpi);
@@ -1010,6 +1192,7 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
         let selected = match id {
             ID_NAV_HOME => ui.page == Page::Home,
             ID_NAV_HISTORY => ui.page == Page::History,
+            ID_NAV_NIGHT => ui.page == Page::Night,
             _ => ui.page == Page::Settings,
         };
         let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
@@ -1042,6 +1225,7 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
         let title = match id {
             ID_NAV_HOME => "홈",
             ID_NAV_HISTORY => "기록",
+            ID_NAV_NIGHT => "야간",
             _ => "설정",
         };
         let mut text: Vec<u16> = title.encode_utf16().collect();

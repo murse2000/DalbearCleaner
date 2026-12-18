@@ -66,6 +66,12 @@ pub fn local_time_hms() -> String {
     format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
 }
 
+/// Current local time as minutes since midnight (including seconds).
+pub fn local_minutes_of_day() -> f64 {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    st.wHour as f64 * 60.0 + st.wMinute as f64 + st.wSecond as f64 / 60.0
+}
+
 /// Current local time as "YYYY-MM-DD HH:MM".
 pub fn local_datetime() -> String {
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -134,6 +140,12 @@ mod tests {
                 assert!(b.is_ascii_digit(), "unexpected byte at {i}: {dt}");
             }
         }
+    }
+
+    #[test]
+    fn local_minutes_of_day_is_in_range() {
+        let m = local_minutes_of_day();
+        assert!(m.is_finite() && (0.0..1440.0).contains(&m), "{m}");
     }
 
     #[test]

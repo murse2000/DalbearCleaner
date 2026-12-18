@@ -61,6 +61,7 @@ unsafe extern "system" fn main_wndproc(
             WM_DESTROY => {
                 app.shared.shutdown.store(true, Ordering::SeqCst);
                 app.shared.wake();
+                app.shared.restore_night_color();
                 app.tray.remove();
                 if let Err(err) = crate::hotkey::unregister(hwnd) {
                     log::warn(&format!("전역 단축키 해제 실패: {err}"));
@@ -172,6 +173,7 @@ unsafe extern "system" fn main_wndproc(
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
                     app.shared.shutdown.store(true, Ordering::SeqCst);
+                    app.shared.restore_night_color();
                     app.tray.remove();
                     PostQuitMessage(0);
                 }
@@ -273,6 +275,7 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
     };
 
     unsafe {
+        (*app_ptr).shared.restore_night_color();
         drop(Box::from_raw(app_ptr));
     }
     code

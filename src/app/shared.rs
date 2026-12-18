@@ -38,6 +38,7 @@ pub struct Shared {
     pub update_state: Mutex<UpdateState>,
     pub history: Mutex<CleanHistory>,
     pub trend: Mutex<Trend>,
+    pub night_color: Mutex<crate::night_color::GammaController>,
     pub cleaning: AtomicBool,
     pub shutdown: AtomicBool,
     pub hwnd: AtomicIsize,
@@ -62,6 +63,7 @@ impl Shared {
             update_state: Mutex::new(UpdateState::Idle),
             history: Mutex::new(CleanHistory::default()),
             trend: Mutex::new(Trend::default()),
+            night_color: Mutex::new(crate::night_color::GammaController::default()),
             cleaning: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
@@ -112,6 +114,14 @@ impl Shared {
 
     pub fn current_metrics(&self) -> Metrics {
         *self.metrics.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Restore the original display gamma ramps and mark night color inactive.
+    pub fn restore_night_color(&self) {
+        self.night_color
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore();
     }
 
     pub fn hwnd(&self) -> Option<HWND> {
@@ -533,5 +543,18 @@ mod tests {
         assert!(!shared.request_clean_kind(CleanKind::CachePurge));
         shared.cleaning.store(false, Ordering::SeqCst);
         assert!(shared.request_clean_kind(CleanKind::CachePurge));
+    }
+
+    #[test]
+    fn restore_night_color_is_noop_when_inactive() {
+        let shared = Shared::new(Config::default());
+        shared.restore_night_color();
+        assert!(
+            !shared
+                .night_color
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_active()
+        );
     }
 }

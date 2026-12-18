@@ -558,6 +558,9 @@ impl App {
         {
             log::error(&format!("전역 단축키 해제 실패: {err}"));
         }
+        if !candidate.night_color.enabled {
+            self.shared.restore_night_color();
+        }
         self.ui.apply_config(&candidate);
         self.ui.apply_enabled(&candidate, self.cleaning);
         self.ui.set_tray_hint(candidate.general.tray_click_action);
@@ -628,6 +631,11 @@ impl App {
             ui::ID_NAV_HISTORY => {
                 if code == BN_CLICKED {
                     self.ui.set_page(Page::History);
+                }
+            }
+            ui::ID_NAV_NIGHT => {
+                if code == BN_CLICKED {
+                    self.ui.set_page(Page::Night);
                 }
             }
             ui::ID_BTN_HISTORY_CLEAR => {
@@ -783,6 +791,42 @@ impl App {
                 if code == BN_CLICKED {
                     let want = ui::is_checked(self.ui.chk_hotkey);
                     self.set_hotkey_enabled(want);
+                }
+            }
+            ui::ID_CHK_NIGHT_ENABLED => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_night_enabled);
+                    if self.update_config(|c| c.night_color.enabled = v) && !v {
+                        self.shared.restore_night_color();
+                    }
+                }
+            }
+            ui::ID_CMB_NIGHT_KELVIN => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_night_kelvin()
+                {
+                    self.update_config(|c| c.night_color.night_kelvin = v);
+                }
+            }
+            ui::ID_CMB_NIGHT_START => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_night_start_minute()
+                {
+                    self.update_config(|c| c.night_color.start_minute = v);
+                }
+            }
+            ui::ID_CMB_NIGHT_END => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_night_end_minute()
+                {
+                    self.update_config(|c| c.night_color.end_minute = v);
+                }
+            }
+            ui::ID_CMB_NIGHT_TRANSITION => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_night_transition_minutes()
+                {
+                    self.update_config(|c| c.night_color.transition_minutes = v);
                 }
             }
             ui::ID_BTN_UPDATE => {
