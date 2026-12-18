@@ -166,24 +166,38 @@ impl Default for GeneralConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NightScheduleMode {
+    #[default]
+    Fixed,
+    SunsetSunrise,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NightColorConfig {
     pub enabled: bool,
+    pub schedule_mode: NightScheduleMode,
     pub night_kelvin: u32,
     pub start_minute: u32,
     pub end_minute: u32,
     pub transition_minutes: u32,
+    pub latitude: f64,
+    pub longitude: f64,
 }
 
 impl Default for NightColorConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            schedule_mode: NightScheduleMode::Fixed,
             night_kelvin: 3400,
             start_minute: 19 * 60,
             end_minute: 7 * 60,
             transition_minutes: 60,
+            latitude: 37.5665,
+            longitude: 126.978,
         }
     }
 }
@@ -203,6 +217,16 @@ impl Config {
         n.start_minute = snap(n.start_minute, &NIGHT_HOUR_OPTIONS, 19 * 60);
         n.end_minute = snap(n.end_minute, &NIGHT_HOUR_OPTIONS, 7 * 60);
         n.transition_minutes = snap(n.transition_minutes, &NIGHT_TRANSITION_OPTIONS, 60);
+        n.latitude = sanitize_coordinate(n.latitude, -90.0, 90.0, 37.5665);
+        n.longitude = sanitize_coordinate(n.longitude, -180.0, 180.0, 126.978);
+    }
+}
+
+fn sanitize_coordinate(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
     }
 }
 
@@ -384,6 +408,9 @@ mod tests {
         assert_eq!(c.night_color.start_minute, 19 * 60);
         assert_eq!(c.night_color.end_minute, 7 * 60);
         assert_eq!(c.night_color.transition_minutes, 60);
+        assert_eq!(c.night_color.schedule_mode, NightScheduleMode::Fixed);
+        assert_eq!(c.night_color.latitude, 37.5665);
+        assert_eq!(c.night_color.longitude, 126.978);
 
         let partial: Config =
             serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
@@ -407,6 +434,38 @@ mod tests {
         assert_eq!(c.night_color.start_minute, 1140);
         assert_eq!(c.night_color.end_minute, 420);
         assert_eq!(c.night_color.transition_minutes, 60);
+    }
+
+    #[test]
+    fn night_color_sunset_mode_roundtrips_clamps_and_defaults() {
+        let mut c = Config::default();
+        c.night_color.schedule_mode = NightScheduleMode::SunsetSunrise;
+        c.night_color.latitude = 123.4;
+        c.night_color.longitude = -999.0;
+        c.normalize();
+        assert_eq!(
+            c.night_color.schedule_mode,
+            NightScheduleMode::SunsetSunrise
+        );
+        assert_eq!(c.night_color.latitude, 90.0);
+        assert_eq!(c.night_color.longitude, -180.0);
+
+        let text = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(c, back);
+
+        let partial: Config = serde_json::from_str(r#"{"night_color":{"enabled":true}}"#).unwrap();
+        assert!(partial.night_color.enabled);
+        assert_eq!(partial.night_color.schedule_mode, NightScheduleMode::Fixed);
+        assert_eq!(partial.night_color.latitude, 37.5665);
+        assert_eq!(partial.night_color.longitude, 126.978);
+
+        let mut bad = Config::default();
+        bad.night_color.latitude = f64::NAN;
+        bad.night_color.longitude = f64::INFINITY;
+        bad.normalize();
+        assert_eq!(bad.night_color.latitude, 37.5665);
+        assert_eq!(bad.night_color.longitude, 126.978);
     }
 
     #[test]

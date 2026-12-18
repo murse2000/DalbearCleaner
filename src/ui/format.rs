@@ -74,6 +74,20 @@ pub fn tray_hint_text(action: TrayClickAction) -> &'static str {
     }
 }
 
+fn parse_coordinate(text: &str) -> Option<f64> {
+    let normalized = text.trim().replace(',', ".");
+    let value: f64 = normalized.parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+pub fn parse_latitude(text: &str) -> Option<f64> {
+    parse_coordinate(text).filter(|v| (-90.0..=90.0).contains(v))
+}
+
+pub fn parse_longitude(text: &str) -> Option<f64> {
+    parse_coordinate(text).filter(|v| (-180.0..=180.0).contains(v))
+}
+
 /// ListView column widths (logical: 112/68/70/120 = 370) scaled for DPI.
 pub fn history_column_widths(dpi: u32) -> [i32; 4] {
     [112, 68, 70, 120].map(|w| scale_logical(w, dpi))
@@ -209,5 +223,20 @@ mod tests {
         assert!(tray_hint_text(TrayClickAction::Clean).contains("바로"));
         assert!(tray_hint_text(TrayClickAction::OpenWindow).contains("창"));
         assert!(tray_hint_text(TrayClickAction::Nothing).contains("꺼져"));
+    }
+
+    #[test]
+    fn parses_latitude_and_longitude_inputs() {
+        assert_eq!(parse_latitude(" 37.5665 "), Some(37.5665));
+        assert_eq!(parse_latitude("37,5665"), Some(37.5665));
+        assert_eq!(parse_latitude("-33.9"), Some(-33.9));
+        assert_eq!(parse_latitude("90.1"), None);
+        assert_eq!(parse_latitude("NaN"), None);
+        assert_eq!(parse_latitude("abc"), None);
+        assert_eq!(parse_latitude(""), None);
+        assert_eq!(parse_longitude("126.978"), Some(126.978));
+        assert_eq!(parse_longitude("-180"), Some(-180.0));
+        assert_eq!(parse_longitude("181"), None);
+        assert_eq!(parse_longitude("inf"), None);
     }
 }

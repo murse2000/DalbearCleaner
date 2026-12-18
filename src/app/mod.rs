@@ -41,14 +41,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{NIIF_ERROR, NIIF_INFO, NOTIFY_ICON_INFOTIP_FLAGS, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, CBN_SELCHANGE, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    IDC_ARROW, IDYES, IsDialogMessageW, KillTimer, LoadCursorW, LoadIconW, MB_ICONQUESTION,
-    MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL,
-    WM_QUERYENDSESSION, WM_SIZE, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
+    DestroyWindow, DispatchMessageW, EN_KILLFOCUS, GWLP_USERDATA, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, IDC_ARROW, IDYES, IsDialogMessageW, KillTimer, LoadCursorW, LoadIconW,
+    MB_ICONQUESTION, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL, WM_QUERYENDSESSION, WM_SIZE, WM_TIMER, WNDCLASS_STYLES,
+    WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -572,6 +573,70 @@ impl App {
         self.balloon("설정 저장 실패", &text, NIIF_ERROR);
     }
 
+    fn commit_night_latitude(&mut self) {
+        match self.ui.night_latitude() {
+            Some(lat) => {
+                let cfg = self
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if (cfg.night_color.latitude - lat).abs() > 1e-9 {
+                    self.update_config(|c| c.night_color.latitude = lat);
+                } else {
+                    self.ui.apply_config(&cfg);
+                }
+            }
+            None => {
+                let cfg = self
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                self.ui.apply_config(&cfg);
+                self.balloon(
+                    "야간 위치 입력 오류",
+                    "위도는 -90~90 사이의 숫자로 입력해 주세요.",
+                    NIIF_ERROR,
+                );
+            }
+        }
+    }
+
+    fn commit_night_longitude(&mut self) {
+        match self.ui.night_longitude() {
+            Some(lon) => {
+                let cfg = self
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if (cfg.night_color.longitude - lon).abs() > 1e-9 {
+                    self.update_config(|c| c.night_color.longitude = lon);
+                } else {
+                    self.ui.apply_config(&cfg);
+                }
+            }
+            None => {
+                let cfg = self
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                self.ui.apply_config(&cfg);
+                self.balloon(
+                    "야간 위치 입력 오류",
+                    "경도는 -180~180 사이의 숫자로 입력해 주세요.",
+                    NIIF_ERROR,
+                );
+            }
+        }
+    }
+
     fn clear_history(&mut self) {
         if !confirm(self.hwnd, "정리 기록을 모두 지우시겠습니까?", "기록 지우기")
         {
@@ -827,6 +892,23 @@ impl App {
                     && let Some(v) = self.ui.selected_night_transition_minutes()
                 {
                     self.update_config(|c| c.night_color.transition_minutes = v);
+                }
+            }
+            ui::ID_CMB_NIGHT_MODE => {
+                if code == CBN_SELCHANGE
+                    && let Some(mode) = self.ui.selected_night_schedule_mode()
+                {
+                    self.update_config(|c| c.night_color.schedule_mode = mode);
+                }
+            }
+            ui::ID_EDIT_NIGHT_LAT => {
+                if code == EN_KILLFOCUS {
+                    self.commit_night_latitude();
+                }
+            }
+            ui::ID_EDIT_NIGHT_LON => {
+                if code == EN_KILLFOCUS {
+                    self.commit_night_longitude();
                 }
             }
             ui::ID_BTN_UPDATE => {

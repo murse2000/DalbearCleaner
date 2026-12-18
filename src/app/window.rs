@@ -95,7 +95,7 @@ unsafe extern "system" fn main_wndproc(
                 FillRect(hdc, &rc, app.ui.bg_brush);
                 LRESULT(1)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 SetBkMode(hdc, TRANSPARENT);
                 SetBkColor(hdc, ui::COLOR_BG);

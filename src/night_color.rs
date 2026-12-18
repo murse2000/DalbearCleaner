@@ -1,6 +1,6 @@
 //! Scheduled warm color temperature (night light) using display gamma ramps.
 
-use crate::config::NightColorConfig;
+use crate::config::{NightColorConfig, NightScheduleMode};
 use std::ffi::c_void;
 use std::mem::size_of;
 use windows::Win32::Foundation::{LPARAM, RECT};
@@ -8,12 +8,22 @@ use windows::Win32::Graphics::Gdi::{
     CreateDCW, DeleteDC, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC, HMONITOR,
     MONITORINFOEXW, ReleaseDC,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemServices::TIME_ZONE_ID_DAYLIGHT;
+use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
 use windows::core::{BOOL, PCWSTR, w};
 
 pub const DAY_KELVIN: f64 = 6500.0;
 pub const GAMMA_RAMP_LEN: usize = 768;
 pub type GammaRamp = [u16; GAMMA_RAMP_LEN];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalDate {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+}
 
 fn smoothstep(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
@@ -53,15 +63,50 @@ pub fn effective_kelvin(night_kelvin: u32, factor: f64) -> f64 {
     DAY_KELVIN + (night_kelvin as f64 - DAY_KELVIN) * factor
 }
 
-/// Kelvin to apply right now, or `None` when neutral (disabled or daytime).
+/// Kelvin to apply for the fixed schedule right now, or `None` when neutral.
 pub fn target_kelvin(cfg: &NightColorConfig, now_minutes: f64) -> Option<f64> {
     if !cfg.enabled {
         return None;
     }
-    let factor = night_factor(
+    target_kelvin_with_window(
+        cfg,
         now_minutes,
         cfg.start_minute as f64,
         cfg.end_minute as f64,
+    )
+}
+
+/// Kelvin to apply right now using the fixed or sunset/sunrise schedule.
+pub fn target_kelvin_for(
+    cfg: &NightColorConfig,
+    now_minutes: f64,
+    date: LocalDate,
+    utc_offset_minutes: i32,
+) -> Option<f64> {
+    if !cfg.enabled {
+        return None;
+    }
+    let (start, end) = match cfg.schedule_mode {
+        NightScheduleMode::Fixed => (cfg.start_minute as f64, cfg.end_minute as f64),
+        NightScheduleMode::SunsetSunrise => {
+            sunrise_sunset_local_minutes(date, cfg.latitude, cfg.longitude, utc_offset_minutes)
+                .map(|(sunrise, sunset)| (sunset, sunrise))
+                .unwrap_or((cfg.start_minute as f64, cfg.end_minute as f64))
+        }
+    };
+    target_kelvin_with_window(cfg, now_minutes, start, end)
+}
+
+fn target_kelvin_with_window(
+    cfg: &NightColorConfig,
+    now_minutes: f64,
+    start_minutes: f64,
+    end_minutes: f64,
+) -> Option<f64> {
+    let factor = night_factor(
+        now_minutes,
+        start_minutes,
+        end_minutes,
         cfg.transition_minutes as f64,
     );
     if factor <= 0.0 {
@@ -71,11 +116,124 @@ pub fn target_kelvin(cfg: &NightColorConfig, now_minutes: f64) -> Option<f64> {
     }
 }
 
-/// Kelvin to apply right now quantized to 10K steps, or `None` when neutral.
-pub fn quantized_target_kelvin(cfg: &NightColorConfig, now_minutes: f64) -> Option<u32> {
-    target_kelvin(cfg, now_minutes)
+fn quantize_target(target: Option<f64>) -> Option<u32> {
+    target
         .map(|kelvin| ((kelvin / 10.0).round() * 10.0).clamp(0.0, DAY_KELVIN) as u32)
         .filter(|&kelvin| kelvin < DAY_KELVIN as u32)
+}
+
+/// Kelvin to apply right now quantized to 10K steps, or `None` when neutral.
+pub fn quantized_target_kelvin(cfg: &NightColorConfig, now_minutes: f64) -> Option<u32> {
+    quantize_target(target_kelvin(cfg, now_minutes))
+}
+
+/// Quantized target for the configured schedule on the given local date.
+pub fn quantized_target_kelvin_for(
+    cfg: &NightColorConfig,
+    now_minutes: f64,
+    date: LocalDate,
+    utc_offset_minutes: i32,
+) -> Option<u32> {
+    quantize_target(target_kelvin_for(
+        cfg,
+        now_minutes,
+        date,
+        utc_offset_minutes,
+    ))
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Day of year (1..=366) for a valid Gregorian date.
+pub fn day_of_year(year: i32, month: u32, day: u32) -> Option<u32> {
+    if !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    let days = [
+        31,
+        if is_leap_year(year) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day > days[(month - 1) as usize] {
+        return None;
+    }
+    Some(days[..(month - 1) as usize].iter().sum::<u32>() + day)
+}
+
+/// Local sunrise and sunset minutes since midnight for a date/location/timezone.
+/// Returns `None` for polar day/night where the sun does not cross the horizon.
+pub fn sunrise_sunset_local_minutes(
+    date: LocalDate,
+    latitude: f64,
+    longitude: f64,
+    utc_offset_minutes: i32,
+) -> Option<(f64, f64)> {
+    if !latitude.is_finite()
+        || !longitude.is_finite()
+        || !(-90.0..=90.0).contains(&latitude)
+        || !(-180.0..=180.0).contains(&longitude)
+    {
+        return None;
+    }
+    let day = day_of_year(date.year, date.month, date.day)? as f64;
+    let gamma = 2.0 * std::f64::consts::PI / 365.0 * (day - 1.0 + 0.5);
+    let eqtime = 229.18
+        * (0.000075 + 0.001868 * gamma.cos()
+            - 0.032077 * gamma.sin()
+            - 0.014615 * (2.0 * gamma).cos()
+            - 0.040849 * (2.0 * gamma).sin());
+    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin()
+        - 0.006758 * (2.0 * gamma).cos()
+        + 0.000907 * (2.0 * gamma).sin()
+        - 0.002697 * (3.0 * gamma).cos()
+        + 0.001480 * (3.0 * gamma).sin();
+    let lat = latitude.to_radians();
+    let zenith = 90.833_f64.to_radians();
+    let cos_ha = (zenith.cos() / (lat.cos() * decl.cos())) - lat.tan() * decl.tan();
+    if !(-1.0..=1.0).contains(&cos_ha) {
+        return None;
+    }
+    let ha_deg = cos_ha.acos().to_degrees();
+    let sunrise_utc = 720.0 - 4.0 * (longitude + ha_deg) - eqtime;
+    let sunset_utc = 720.0 - 4.0 * (longitude - ha_deg) - eqtime;
+    let offset = utc_offset_minutes as f64;
+    Some((
+        (sunrise_utc + offset).rem_euclid(1440.0),
+        (sunset_utc + offset).rem_euclid(1440.0),
+    ))
+}
+
+/// Current local calendar date.
+pub fn local_date() -> LocalDate {
+    let st = unsafe { GetLocalTime() };
+    LocalDate {
+        year: st.wYear as i32,
+        month: st.wMonth as u32,
+        day: st.wDay as u32,
+    }
+}
+
+/// Current local UTC offset in minutes (east positive, including DST).
+pub fn local_utc_offset_minutes() -> i32 {
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    let bias = if id == TIME_ZONE_ID_DAYLIGHT {
+        tz.Bias + tz.DaylightBias
+    } else {
+        tz.Bias + tz.StandardBias
+    };
+    -bias
 }
 
 fn blackbody_raw(kelvin: f64) -> [f64; 3] {
@@ -324,6 +482,119 @@ mod tests {
         assert!(warmer[1] < warm[1]);
         assert!(warmer[2] < warm[2]);
         assert!(kelvin_rgb(5000.0)[2] > warm[2]);
+    }
+
+    #[test]
+    fn day_of_year_handles_leap_years_and_invalid_dates() {
+        assert_eq!(day_of_year(2026, 1, 1), Some(1));
+        assert_eq!(day_of_year(2026, 3, 1), Some(60));
+        assert_eq!(day_of_year(2024, 3, 1), Some(61));
+        assert_eq!(day_of_year(2026, 12, 31), Some(365));
+        assert_eq!(day_of_year(2024, 12, 31), Some(366));
+        assert_eq!(day_of_year(2026, 0, 1), None);
+        assert_eq!(day_of_year(2026, 13, 1), None);
+        assert_eq!(day_of_year(2026, 2, 29), None);
+        assert_eq!(day_of_year(2024, 2, 29), Some(60));
+    }
+
+    #[test]
+    fn sunrise_sunset_local_minutes_match_seoul_seasons() {
+        let equinox = LocalDate {
+            year: 2026,
+            month: 3,
+            day: 20,
+        };
+        let (rise, set) =
+            sunrise_sunset_local_minutes(equinox, 37.5665, 126.978, 540).expect("equinox");
+        assert!((385.0..=410.0).contains(&rise), "rise {rise}");
+        assert!((1110.0..=1135.0).contains(&set), "set {set}");
+        assert!(rise < set);
+
+        let summer = LocalDate {
+            year: 2026,
+            month: 6,
+            day: 21,
+        };
+        let (sr, ss) = sunrise_sunset_local_minutes(summer, 37.5665, 126.978, 540).expect("summer");
+        assert!(ss - sr > 840.0, "summer day {} min", ss - sr);
+
+        let winter = LocalDate {
+            year: 2026,
+            month: 12,
+            day: 21,
+        };
+        let (wr, ws) = sunrise_sunset_local_minutes(winter, 37.5665, 126.978, 540).expect("winter");
+        assert!(ws - wr < 600.0, "winter day {} min", ws - wr);
+        assert!(ws - wr > 500.0);
+
+        let (utc_r, utc_s) =
+            sunrise_sunset_local_minutes(equinox, 37.5665, 126.978, 0).expect("utc");
+        assert!(((rise - utc_r).rem_euclid(1440.0) - 540.0).abs() < 1e-6);
+        assert!(((set - utc_s).rem_euclid(1440.0) - 540.0).abs() < 1e-6);
+
+        let polar_summer = LocalDate {
+            year: 2026,
+            month: 6,
+            day: 21,
+        };
+        assert_eq!(
+            sunrise_sunset_local_minutes(polar_summer, 80.0, 0.0, 0),
+            None
+        );
+        let polar_winter = LocalDate {
+            year: 2026,
+            month: 12,
+            day: 21,
+        };
+        assert_eq!(
+            sunrise_sunset_local_minutes(polar_winter, 80.0, 0.0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn sunset_schedule_warms_at_night_and_falls_back_for_polar() {
+        let date = LocalDate {
+            year: 2026,
+            month: 3,
+            day: 20,
+        };
+        let cfg = NightColorConfig {
+            enabled: true,
+            schedule_mode: NightScheduleMode::SunsetSunrise,
+            ..NightColorConfig::default()
+        };
+        assert_eq!(target_kelvin_for(&cfg, 12.0 * 60.0, date, 540), None);
+        let night = target_kelvin_for(&cfg, 23.0 * 60.0, date, 540).expect("night");
+        assert!((night - 3400.0).abs() < 1e-6);
+        let early = target_kelvin_for(&cfg, 2.0 * 60.0, date, 540).expect("early morning");
+        assert!((early - 3400.0).abs() < 1e-6);
+        assert_eq!(
+            quantized_target_kelvin_for(&cfg, 23.0 * 60.0, date, 540),
+            Some(3400)
+        );
+
+        let polar_cfg = NightColorConfig {
+            enabled: true,
+            schedule_mode: NightScheduleMode::SunsetSunrise,
+            latitude: 85.0,
+            longitude: 0.0,
+            transition_minutes: 0,
+            ..NightColorConfig::default()
+        };
+        let polar_summer = LocalDate {
+            year: 2026,
+            month: 6,
+            day: 21,
+        };
+        assert_eq!(
+            target_kelvin_for(&polar_cfg, 12.0 * 60.0, polar_summer, 0),
+            None
+        );
+        // Polar day falls back to the fixed schedule (19:00-07:00).
+        let fallback_night = target_kelvin_for(&polar_cfg, 23.0 * 60.0, polar_summer, 0)
+            .expect("fallback fixed night");
+        assert!((fallback_night - 3400.0).abs() < 1e-6);
     }
 
     #[test]

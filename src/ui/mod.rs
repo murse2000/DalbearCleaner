@@ -10,8 +10,8 @@ pub use controls::{
     set_combo_by_value, set_text,
 };
 use controls::{
-    current_hinstance, make_button, make_checkbox, make_combo, make_font, make_group, make_label,
-    move_control, place_rect, set_font, show_control,
+    current_hinstance, get_text, make_button, make_checkbox, make_combo, make_edit, make_font,
+    make_group, make_label, move_control, place_rect, set_font, show_control,
 };
 pub use format::*;
 use meter::meter_wndproc;
@@ -19,7 +19,8 @@ use meter::meter_wndproc;
 use crate::app::App;
 use crate::config::{
     CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, NIGHT_HOUR_OPTIONS,
-    NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS, PERCENT_OPTIONS, TrayClickAction,
+    NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS, NightScheduleMode, PERCENT_OPTIONS,
+    TrayClickAction,
 };
 use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
@@ -53,12 +54,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_OWNERDRAW, BS_PUSHBUTTON,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
-    GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetParent, GetWindow,
-    GetWindowLongPtrW, HMENU, IDC_ARROW, IsWindowVisible, LoadCursorW, MoveWindow,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
-    WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_AUTOHSCROLL, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetParent,
+    GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
+    IsWindowVisible, LoadCursorW, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -122,6 +124,9 @@ pub const ID_CMB_NIGHT_KELVIN: usize = 501;
 pub const ID_CMB_NIGHT_START: usize = 502;
 pub const ID_CMB_NIGHT_END: usize = 503;
 pub const ID_CMB_NIGHT_TRANSITION: usize = 504;
+pub const ID_CMB_NIGHT_MODE: usize = 505;
+pub const ID_EDIT_NIGHT_LAT: usize = 506;
+pub const ID_EDIT_NIGHT_LON: usize = 507;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -206,6 +211,8 @@ pub struct Ui {
     night_heading: HWND,
     grp_night: HWND,
     pub chk_night_enabled: HWND,
+    lbl_night_mode: HWND,
+    cmb_night_mode: HWND,
     lbl_night_kelvin: HWND,
     cmb_night_kelvin: HWND,
     lbl_night_start: HWND,
@@ -214,6 +221,10 @@ pub struct Ui {
     cmb_night_end: HWND,
     lbl_night_transition: HWND,
     cmb_night_transition: HWND,
+    lbl_night_lat: HWND,
+    edt_night_lat: HWND,
+    lbl_night_lon: HWND,
+    edt_night_lon: HWND,
     lbl_night_note: HWND,
     lbl_night_note2: HWND,
     lbl_night_note3: HWND,
@@ -387,6 +398,10 @@ pub fn create(parent: HWND) -> Ui {
             }
         })
         .collect();
+    let night_mode_items: Vec<String> = ["고정 시간", "일몰~일출 자동"]
+        .into_iter()
+        .map(String::from)
+        .collect();
 
     let meter = unsafe {
         CreateWindowExW(
@@ -479,6 +494,8 @@ pub fn create(parent: HWND) -> Ui {
             ID_CHK_NIGHT_ENABLED,
             hinst,
         ),
+        lbl_night_mode: make_label(parent, "일정 방식", SS_LEFT, hinst),
+        cmb_night_mode: make_combo(parent, ID_CMB_NIGHT_MODE, &night_mode_items, hinst),
         lbl_night_kelvin: make_label(parent, "야간 색온도", SS_LEFT, hinst),
         cmb_night_kelvin: make_combo(parent, ID_CMB_NIGHT_KELVIN, &night_kelvin_items, hinst),
         lbl_night_start: make_label(parent, "시작 시각", SS_LEFT, hinst),
@@ -492,9 +509,13 @@ pub fn create(parent: HWND) -> Ui {
             &night_transition_items,
             hinst,
         ),
+        lbl_night_lat: make_label(parent, "위도", SS_LEFT, hinst),
+        edt_night_lat: make_edit(parent, "37.5665", ID_EDIT_NIGHT_LAT, hinst),
+        lbl_night_lon: make_label(parent, "경도", SS_LEFT, hinst),
+        edt_night_lon: make_edit(parent, "126.9780", ID_EDIT_NIGHT_LON, hinst),
         lbl_night_note: make_label(
             parent,
-            "시작 시각부터 전환 시간 동안 목표 색온도로 서서히 변하고, 종료 시각 전 전환 시간 동안 원래 색으로 돌아옵니다.\n자정을 넘기는 일정과 시작=종료(항상 적용)를 지원합니다.",
+            "시작 시각부터 전환 시간 동안 목표 색온도로 서서히 변하고, 종료 시각 전 전환 시간 동안 원래 색으로 돌아옵니다.\n일몰~일출 자동은 입력한 위도·경도로 계산하며, 극지방 등에서는 고정 시간을 사용합니다.",
             SS_LEFT,
             hinst,
         ),
@@ -604,6 +625,7 @@ impl Ui {
             set_font(self.grp_night, self.fonts.group);
             set_font(self.chk_night_enabled, self.fonts.body);
             for cmb in [
+                self.cmb_night_mode,
                 self.cmb_night_kelvin,
                 self.cmb_night_start,
                 self.cmb_night_end,
@@ -611,11 +633,17 @@ impl Ui {
             ] {
                 set_font(cmb, self.fonts.body);
             }
+            for edit in [self.edt_night_lat, self.edt_night_lon] {
+                set_font(edit, self.fonts.body);
+            }
             for label in [
+                self.lbl_night_mode,
                 self.lbl_night_kelvin,
                 self.lbl_night_start,
                 self.lbl_night_end,
                 self.lbl_night_transition,
+                self.lbl_night_lat,
+                self.lbl_night_lon,
             ] {
                 set_font(label, self.fonts.body);
             }
@@ -716,6 +744,9 @@ impl Ui {
 
         let n = &cfg.night_color;
         set_check(self.chk_night_enabled, n.enabled);
+        self.set_night_schedule_mode(n.schedule_mode);
+        set_text(self.edt_night_lat, &format!("{:.4}", n.latitude));
+        set_text(self.edt_night_lon, &format!("{:.4}", n.longitude));
         set_combo_by_value(self.cmb_night_kelvin, &NIGHT_KELVIN_OPTIONS, n.night_kelvin);
         set_combo_by_value(self.cmb_night_start, &NIGHT_HOUR_OPTIONS, n.start_minute);
         set_combo_by_value(self.cmb_night_end, &NIGHT_HOUR_OPTIONS, n.end_minute);
@@ -735,10 +766,14 @@ impl Ui {
         enable_window(self.cmb_cache_min, a.cache_purge_enabled);
         enable_window(self.cmb_free_max, a.cache_purge_enabled);
         let night = cfg.night_color.enabled;
+        let sunset = cfg.night_color.schedule_mode == NightScheduleMode::SunsetSunrise;
+        enable_window(self.cmb_night_mode, night);
         enable_window(self.cmb_night_kelvin, night);
-        enable_window(self.cmb_night_start, night);
-        enable_window(self.cmb_night_end, night);
         enable_window(self.cmb_night_transition, night);
+        enable_window(self.cmb_night_start, night && !sunset);
+        enable_window(self.cmb_night_end, night && !sunset);
+        enable_window(self.edt_night_lat, night && sunset);
+        enable_window(self.edt_night_lon, night && sunset);
         enable_window(self.btn_clean, !cleaning && cfg.targets.any_enabled());
     }
 
@@ -909,6 +944,39 @@ impl Ui {
         combo_selected_value(self.cmb_night_transition, &NIGHT_TRANSITION_OPTIONS)
     }
 
+    pub fn set_night_schedule_mode(&self, mode: NightScheduleMode) {
+        if self.cmb_night_mode.0.is_null() {
+            return;
+        }
+        let index = match mode {
+            NightScheduleMode::Fixed => 0,
+            NightScheduleMode::SunsetSunrise => 1,
+        };
+        unsafe {
+            SendMessageW(self.cmb_night_mode, CB_SETCURSEL, Some(WPARAM(index)), None);
+        }
+    }
+
+    pub fn selected_night_schedule_mode(&self) -> Option<NightScheduleMode> {
+        if self.cmb_night_mode.0.is_null() {
+            return None;
+        }
+        let index = unsafe { SendMessageW(self.cmb_night_mode, CB_GETCURSEL, None, None).0 };
+        match index {
+            0 => Some(NightScheduleMode::Fixed),
+            1 => Some(NightScheduleMode::SunsetSunrise),
+            _ => None,
+        }
+    }
+
+    pub fn night_latitude(&self) -> Option<f64> {
+        parse_latitude(&get_text(self.edt_night_lat))
+    }
+
+    pub fn night_longitude(&self) -> Option<f64> {
+        parse_longitude(&get_text(self.edt_night_lon))
+    }
+
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         let show_home = page == Page::Home;
@@ -943,6 +1011,8 @@ impl Ui {
             self.night_heading,
             self.grp_night,
             self.chk_night_enabled,
+            self.lbl_night_mode,
+            self.cmb_night_mode,
             self.lbl_night_kelvin,
             self.cmb_night_kelvin,
             self.lbl_night_start,
@@ -951,6 +1021,10 @@ impl Ui {
             self.cmb_night_end,
             self.lbl_night_transition,
             self.cmb_night_transition,
+            self.lbl_night_lat,
+            self.edt_night_lat,
+            self.lbl_night_lon,
+            self.edt_night_lon,
             self.lbl_night_note,
             self.lbl_night_note2,
             self.lbl_night_note3,
@@ -1066,19 +1140,25 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
 
     // Night color page.
     place_rect(ui.night_heading, 20, 42, 400, 22, dpi);
-    place_rect(ui.grp_night, 16, 64, 408, 284, dpi);
+    place_rect(ui.grp_night, 16, 64, 408, 360, dpi);
     place_rect(ui.chk_night_enabled, 28, 84, 384, 20, dpi);
-    place_rect(ui.lbl_night_kelvin, 28, 112, 100, 18, dpi);
-    move_control(ui.cmb_night_kelvin, 136, 109, 120, combo_h, dpi);
-    place_rect(ui.lbl_night_start, 28, 142, 58, 18, dpi);
-    move_control(ui.cmb_night_start, 90, 139, 92, combo_h, dpi);
-    place_rect(ui.lbl_night_end, 212, 142, 58, 18, dpi);
-    move_control(ui.cmb_night_end, 274, 139, 92, combo_h, dpi);
-    place_rect(ui.lbl_night_transition, 28, 172, 78, 18, dpi);
-    move_control(ui.cmb_night_transition, 112, 169, 110, combo_h, dpi);
-    place_rect(ui.lbl_night_note, 28, 198, 384, 50, dpi);
-    place_rect(ui.lbl_night_note2, 28, 254, 384, 36, dpi);
-    place_rect(ui.lbl_night_note3, 28, 296, 384, 36, dpi);
+    place_rect(ui.lbl_night_mode, 28, 112, 78, 18, dpi);
+    move_control(ui.cmb_night_mode, 112, 109, 160, combo_h, dpi);
+    place_rect(ui.lbl_night_kelvin, 28, 142, 78, 18, dpi);
+    move_control(ui.cmb_night_kelvin, 112, 139, 120, combo_h, dpi);
+    place_rect(ui.lbl_night_start, 28, 172, 58, 18, dpi);
+    move_control(ui.cmb_night_start, 90, 169, 92, combo_h, dpi);
+    place_rect(ui.lbl_night_end, 212, 172, 58, 18, dpi);
+    move_control(ui.cmb_night_end, 274, 169, 92, combo_h, dpi);
+    place_rect(ui.lbl_night_transition, 28, 202, 78, 18, dpi);
+    move_control(ui.cmb_night_transition, 112, 199, 110, combo_h, dpi);
+    place_rect(ui.lbl_night_lat, 28, 232, 58, 18, dpi);
+    place_rect(ui.edt_night_lat, 90, 229, 104, 22, dpi);
+    place_rect(ui.lbl_night_lon, 212, 232, 58, 18, dpi);
+    place_rect(ui.edt_night_lon, 274, 229, 128, 22, dpi);
+    place_rect(ui.lbl_night_note, 28, 260, 384, 64, dpi);
+    place_rect(ui.lbl_night_note2, 28, 330, 384, 36, dpi);
+    place_rect(ui.lbl_night_note3, 28, 370, 384, 38, dpi);
 
     // Settings page: three group boxes.
     place_rect(ui.grp_auto, 16, 44, 408, 154, dpi);

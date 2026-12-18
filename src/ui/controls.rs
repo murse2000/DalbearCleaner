@@ -91,6 +91,12 @@ pub(super) fn make_button(
     unsafe { create_control(parent, w!("BUTTON"), text, style, id, hinst) }
 }
 
+pub(super) fn make_edit(parent: HWND, text: &str, id: usize, hinst: HINSTANCE) -> HWND {
+    let style =
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+    unsafe { create_control(parent, w!("EDIT"), text, style, id, hinst) }
+}
+
 pub(super) fn make_combo(parent: HWND, id: usize, items: &[String], hinst: HINSTANCE) -> HWND {
     let style =
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
@@ -131,6 +137,21 @@ pub fn set_text(hwnd: HWND, text: &str) {
     let text_w = wide(text);
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(text_w.as_ptr()));
+    }
+}
+
+pub(super) fn get_text(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
     }
 }
 
