@@ -96,6 +96,7 @@ pub struct GeneralConfig {
     pub run_at_startup: bool,
     pub clean_on_tray_click: bool,
     pub auto_check_updates: bool,
+    pub hotkey_enabled: bool,
 }
 
 impl Default for GeneralConfig {
@@ -104,6 +105,7 @@ impl Default for GeneralConfig {
             run_at_startup: false,
             clean_on_tray_click: true,
             auto_check_updates: true,
+            hotkey_enabled: false,
         }
     }
 }
@@ -208,6 +210,15 @@ mod tests {
         assert!(!c.general.run_at_startup);
         assert!(c.general.clean_on_tray_click);
         assert!(c.general.auto_check_updates);
+        assert!(!c.general.hotkey_enabled);
+    }
+
+    #[test]
+    fn partial_general_defaults_hotkey_to_false() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
+        assert!(!cfg.general.hotkey_enabled);
+        assert!(!cfg.general.auto_check_updates);
     }
 
     #[test]

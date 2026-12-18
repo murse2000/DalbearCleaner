@@ -47,8 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
     WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_NCCREATE, WM_NEXTDLGCTL, WM_QUERYENDSESSION,
-    WM_SIZE, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
+    WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL,
+    WM_QUERYENDSESSION, WM_SIZE, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -200,6 +200,21 @@ impl App {
             .clone();
         self.ui.refresh_history(&history_snapshot);
 
+        if cfg.general.hotkey_enabled
+            && let Err(err) = crate::hotkey::register(self.hwnd)
+        {
+            log::error(&format!("전역 단축키 등록 실패: {err}"));
+            ui::set_check(self.ui.chk_hotkey, false);
+            {
+                let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                guard.general.hotkey_enabled = false;
+                if let Err(save_err) = config::save(&guard) {
+                    log::warn(&format!("설정 저장 실패: {save_err}"));
+                }
+            }
+            self.balloon("전역 단축키 등록 실패", &err, NIIF_ERROR);
+        }
+
         if self.updated_from.is_some() {
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_INSTALLED_NOTIFY, 800, None);
@@ -309,6 +324,27 @@ impl App {
         } else {
             "자동 정리 재개"
         });
+    }
+
+    pub fn set_hotkey_enabled(&mut self, want: bool) {
+        if want {
+            if let Err(err) = crate::hotkey::register(self.hwnd) {
+                log::error(&format!("전역 단축키 등록 실패: {err}"));
+                ui::set_check(self.ui.chk_hotkey, false);
+                self.balloon("전역 단축키 등록 실패", &err, NIIF_ERROR);
+                return;
+            }
+            if !self.update_config(|c| c.general.hotkey_enabled = true) {
+                crate::hotkey::unregister(self.hwnd);
+            }
+        } else {
+            crate::hotkey::unregister(self.hwnd);
+            if !self.update_config(|c| c.general.hotkey_enabled = false)
+                && let Err(err) = crate::hotkey::register(self.hwnd)
+            {
+                log::error(&format!("전역 단축키 재등록 실패: {err}"));
+            }
+        }
     }
 
     pub fn set_autostart(&mut self, want: bool) {
@@ -440,7 +476,7 @@ impl App {
         self.tray.balloon(title, text, flags);
     }
 
-    fn update_config(&mut self, change: impl FnOnce(&mut Config)) {
+    fn update_config(&mut self, change: impl FnOnce(&mut Config)) -> bool {
         let previous = self
             .shared
             .config
@@ -456,10 +492,11 @@ impl App {
             self.ui.apply_config(&previous);
             self.ui.apply_enabled(&previous, self.cleaning);
             self.ui.set_tray_hint(previous.general.clean_on_tray_click);
-            return;
+            return false;
         }
         self.ui.apply_enabled(&candidate, self.cleaning);
         self.ui.set_tray_hint(candidate.general.clean_on_tray_click);
+        true
     }
 
     fn restore_defaults(&mut self) {
@@ -694,6 +731,12 @@ impl App {
                 if code == BN_CLICKED {
                     let v = ui::is_checked(self.ui.chk_auto_update);
                     self.update_config(|c| c.general.auto_check_updates = v);
+                }
+            }
+            ui::ID_CHK_HOTKEY => {
+                if code == BN_CLICKED {
+                    let want = ui::is_checked(self.ui.chk_hotkey);
+                    self.set_hotkey_enabled(want);
                 }
             }
             ui::ID_BTN_UPDATE => {

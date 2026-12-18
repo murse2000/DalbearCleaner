@@ -62,6 +62,7 @@ unsafe extern "system" fn main_wndproc(
                 app.shared.shutdown.store(true, Ordering::SeqCst);
                 app.shared.wake();
                 app.tray.remove();
+                crate::hotkey::unregister(hwnd);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -117,6 +118,12 @@ unsafe extern "system" fn main_wndproc(
                 } else {
                     let forward = wparam.0 == 0;
                     let _ = ui::focus_next_control(hwnd, forward);
+                }
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                if wparam.0 as i32 == crate::hotkey::HOTKEY_ID {
+                    app.request_clean();
                 }
                 LRESULT(0)
             }

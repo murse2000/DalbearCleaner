@@ -113,6 +113,8 @@ pub const ID_CHK_AUTOSTART: usize = 401;
 pub const ID_CHK_AUTO_UPDATE: usize = 402;
 pub const ID_BTN_UPDATE: usize = 403;
 pub const ID_BTN_DEFAULTS: usize = 404;
+pub const ID_CHK_HOTKEY: usize = 406;
+pub const ID_CMB_TRAY_CLICK: usize = 405;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -227,6 +229,7 @@ pub struct Ui {
     pub chk_tray_click: HWND,
     pub chk_autostart: HWND,
     pub chk_auto_update: HWND,
+    pub chk_hotkey: HWND,
     lbl_version: HWND,
     btn_update: HWND,
     btn_defaults: HWND,
@@ -465,6 +468,12 @@ pub fn create(parent: HWND) -> Ui {
         ),
         chk_autostart: make_checkbox(parent, "Windows 시작 시 실행", ID_CHK_AUTOSTART, hinst),
         chk_auto_update: make_checkbox(parent, "업데이트 자동 확인", ID_CHK_AUTO_UPDATE, hinst),
+        chk_hotkey: make_checkbox(
+            parent,
+            "전역 단축키로 즉시 정리 (Ctrl+Alt+M)",
+            ID_CHK_HOTKEY,
+            hinst,
+        ),
         lbl_version: make_label(
             parent,
             &format!("버전 v{}", current_version()),
@@ -521,6 +530,7 @@ impl Ui {
                 self.chk_tray_click,
                 self.chk_autostart,
                 self.chk_auto_update,
+                self.chk_hotkey,
             ] {
                 set_font(chk, self.fonts.body);
             }
@@ -584,6 +594,7 @@ impl Ui {
         set_check(self.chk_tray_click, g.clean_on_tray_click);
         set_check(self.chk_autostart, g.run_at_startup);
         set_check(self.chk_auto_update, g.auto_check_updates);
+        set_check(self.chk_hotkey, g.hotkey_enabled);
     }
 
     pub fn apply_enabled(&self, cfg: &Config, cleaning: bool) {
@@ -784,6 +795,7 @@ impl Ui {
             self.chk_tray_click,
             self.chk_autostart,
             self.chk_auto_update,
+            self.chk_hotkey,
             self.lbl_version,
             self.btn_update,
             self.btn_defaults,
@@ -854,11 +866,11 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     }
 
     // Settings page: three group boxes.
-    place_rect(ui.grp_auto, 16, 62, 448, 186, dpi);
-    place_rect(ui.grp_targets, 16, 256, 448, 144, dpi);
-    place_rect(ui.grp_general, 16, 408, 448, 178, dpi);
+    place_rect(ui.grp_auto, 16, 62, 448, 174, dpi);
+    place_rect(ui.grp_targets, 16, 242, 448, 144, dpi);
+    place_rect(ui.grp_general, 16, 392, 448, 182, dpi);
 
-    let auto_rows = [84, 110, 136, 162, 188, 214];
+    let auto_rows = [82, 106, 130, 154, 178, 202];
     for (chk, cmb, lbl, y) in [
         (
             ui.chk_physical,
@@ -898,7 +910,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.chk_fullscreen, 28, auto_rows[5], 424, 22, dpi);
 
     // Group 2 (targets): two columns.
-    let target_rows = [280, 304, 328, 352];
+    let target_rows = [264, 288, 312, 336];
     let left = [
         ui.chk_file_cache,
         ui.chk_ws_target,
@@ -912,16 +924,17 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
             place_rect(hwnd, 244, y, 208, 22, dpi);
         }
     }
-    place_rect(ui.lbl_targets_note, 28, 376, 424, 18, dpi);
+    place_rect(ui.lbl_targets_note, 28, 360, 424, 18, dpi);
 
     // Group 3 (general).
-    place_rect(ui.chk_tray_click, 28, 432, 420, 22, dpi);
-    place_rect(ui.chk_autostart, 28, 456, 420, 22, dpi);
-    place_rect(ui.chk_auto_update, 28, 480, 420, 22, dpi);
-    place_rect(ui.lbl_version, 28, 512, 140, 20, dpi);
-    place_rect(ui.btn_defaults, 214, 506, 100, 30, dpi);
-    place_rect(ui.btn_update, 322, 506, 126, 30, dpi);
-    place_rect(ui.lbl_update_status, 28, 542, 420, 20, dpi);
+    place_rect(ui.chk_tray_click, 28, 414, 420, 22, dpi);
+    place_rect(ui.chk_autostart, 28, 438, 420, 22, dpi);
+    place_rect(ui.chk_auto_update, 28, 462, 420, 22, dpi);
+    place_rect(ui.chk_hotkey, 28, 486, 420, 22, dpi);
+    place_rect(ui.lbl_version, 28, 518, 140, 20, dpi);
+    place_rect(ui.btn_defaults, 214, 512, 100, 30, dpi);
+    place_rect(ui.btn_update, 322, 512, 126, 30, dpi);
+    place_rect(ui.lbl_update_status, 28, 548, 420, 20, dpi);
 
     unsafe {
         let _ = InvalidateRect(Some(ui.meter), None, false);
