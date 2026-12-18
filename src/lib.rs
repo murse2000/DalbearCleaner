@@ -7,6 +7,7 @@ pub mod log;
 pub mod memory;
 pub mod scheduler;
 pub mod tray;
+pub mod trend;
 pub mod ui;
 pub mod updater;
 pub mod util;

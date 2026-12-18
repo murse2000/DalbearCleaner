@@ -51,6 +51,11 @@ fn engine_loop(shared: Arc<Shared>) {
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + Duration::from_secs(1);
             let metrics = sampler.sample();
+            shared
+                .trend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(metrics.phys_pct());
             *shared.metrics.lock().unwrap_or_else(|e| e.into_inner()) = metrics;
             post_to_ui(&shared, WM_APP_METRICS, 0, 0);
 

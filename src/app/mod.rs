@@ -716,6 +716,7 @@ impl App {
     fn on_metrics(&mut self) {
         let metrics = self.shared.current_metrics();
         self.ui.update_metrics(&metrics);
+        self.ui.invalidate_trend();
         if !self.cleaning {
             self.tray.set_tip(&tray::format_tooltip_with_pause(
                 &metrics,

@@ -5,6 +5,7 @@ use crate::cleaner::{CleanKind, CleanReport};
 use crate::config::Config;
 use crate::history::{CleanHistory, CleanRecord};
 use crate::memory::Metrics;
+use crate::trend::Trend;
 use crate::updater::UpdateState;
 use crate::util::wide;
 use std::ffi::c_void;
@@ -36,6 +37,7 @@ pub struct Shared {
     pub last_report: Mutex<Option<CleanReport>>,
     pub update_state: Mutex<UpdateState>,
     pub history: Mutex<CleanHistory>,
+    pub trend: Mutex<Trend>,
     pub cleaning: AtomicBool,
     pub shutdown: AtomicBool,
     pub hwnd: AtomicIsize,
@@ -59,6 +61,7 @@ impl Shared {
             last_report: Mutex::new(None),
             update_state: Mutex::new(UpdateState::Idle),
             history: Mutex::new(CleanHistory::default()),
+            trend: Mutex::new(Trend::default()),
             cleaning: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),

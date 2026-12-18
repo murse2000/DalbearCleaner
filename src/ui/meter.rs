@@ -66,9 +66,9 @@ unsafe fn paint_meter(hwnd: HWND, hdc: HDC) {
         FillRect(mem, &rc, bg_brush);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
-        let track_h = scale_logical(24, dpi).min(h / 2).max(8);
+        let track_h = scale_logical(22, dpi).min(h / 2).max(8);
         let margin = scale_logical(6, dpi);
-        let top = (scale_logical(74, dpi)).min(h - track_h - 1).max(0);
+        let top = (scale_logical(62, dpi)).min(h - track_h - 1).max(0);
 
         let color = if pct >= 90.0 {
             COLOR_RED

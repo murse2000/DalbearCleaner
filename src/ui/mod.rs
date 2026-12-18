@@ -3,6 +3,7 @@
 mod controls;
 mod format;
 mod meter;
+mod trend;
 
 pub use controls::{
     combo_selected_value, enable_window, focus_next_control, is_checked, set_check,
@@ -84,6 +85,7 @@ pub const ID_BTN_CLEAN: usize = 103;
 pub const ID_NAV_HISTORY: usize = 104;
 const ID_HISTORY_LIST: usize = 105;
 pub const ID_BTN_HISTORY_CLEAR: usize = 106;
+const ID_TREND: usize = 107;
 
 pub const ID_CHK_PHYSICAL: usize = 200;
 pub const ID_CMB_PHYSICAL: usize = 201;
@@ -179,6 +181,7 @@ pub struct Ui {
     btn_history_clear: HWND,
 
     meter: HWND,
+    trend: HWND,
     home_heading: HWND,
     admin_label: HWND,
     metric_names: [HWND; 4],
@@ -247,15 +250,25 @@ pub fn main_window_style() -> WINDOW_STYLE {
 
 pub fn register_classes(hinst: HINSTANCE) {
     unsafe {
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(meter_wndproc),
             hInstance: hinst,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hCursor: cursor,
             lpszClassName: w!("DalbearMeter"),
             ..Default::default()
         };
         let _ = RegisterClassExW(&wc);
+        let trend_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(trend::trend_wndproc),
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: w!("DalbearTrend"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&trend_wc);
     }
 }
 
@@ -343,6 +356,24 @@ pub fn create(parent: HWND) -> Ui {
         .unwrap_or_default()
     };
 
+    let trend = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("DalbearTrend"),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            Some(HMENU(ID_TREND as *mut c_void)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default()
+    };
+
     let mut ui = Ui {
         dpi,
         fonts: Fonts::create(dpi),
@@ -358,6 +389,7 @@ pub fn create(parent: HWND) -> Ui {
         btn_history_clear: make_button(parent, "기록 지우기", ID_BTN_HISTORY_CLEAR, hinst, false),
 
         meter,
+        trend,
         home_heading: make_label(parent, "메모리 사용량", SS_LEFT, hinst),
         admin_label: make_label(parent, "관리자 권한으로 실행 중", SS_RIGHT, hinst),
         metric_names: [
@@ -575,6 +607,12 @@ impl Ui {
         }
     }
 
+    pub fn invalidate_trend(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.trend), None, false);
+        }
+    }
+
     pub fn update_cleaning(&self, cleaning: bool) {
         set_text(
             self.btn_clean,
@@ -691,6 +729,7 @@ impl Ui {
         let show_settings = page == Page::Settings;
         let home = [
             self.meter,
+            self.trend,
             self.home_heading,
             self.admin_label,
             self.metric_names[0],
@@ -784,17 +823,18 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     // Home page.
     place_rect(ui.home_heading, 24, 64, 280, 24, dpi);
     place_rect(ui.admin_label, 300, 67, 156, 20, dpi);
-    place_rect(ui.meter, 24, 94, 432, 126, dpi);
-    let row_y = [238, 272, 306, 340];
+    place_rect(ui.meter, 24, 92, 432, 112, dpi);
+    place_rect(ui.trend, 24, 210, 432, 54, dpi);
+    let row_y = [274, 306, 338, 370];
     for (i, y) in row_y.into_iter().enumerate() {
         place_rect(ui.metric_names[i], 24, y, 140, 22, dpi);
         place_rect(ui.metric_values[i], 150, y, 306, 22, dpi);
     }
-    place_rect(ui.btn_clean, 24, 392, 432, 46, dpi);
-    place_rect(ui.last_report, 24, 446, 432, 22, dpi);
-    place_rect(ui.tray_hint, 24, 488, 432, 20, dpi);
-    place_rect(ui.footer_hint, 24, 514, 432, 18, dpi);
-    place_rect(ui.pause_label, 24, 540, 432, 20, dpi);
+    place_rect(ui.btn_clean, 24, 400, 432, 44, dpi);
+    place_rect(ui.last_report, 24, 450, 432, 22, dpi);
+    place_rect(ui.tray_hint, 24, 482, 432, 20, dpi);
+    place_rect(ui.footer_hint, 24, 508, 432, 18, dpi);
+    place_rect(ui.pause_label, 24, 534, 432, 20, dpi);
 
     // History page.
     place_rect(ui.history_summary, 24, 64, 432, 22, dpi);
@@ -885,6 +925,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
 
     unsafe {
         let _ = InvalidateRect(Some(ui.meter), None, false);
+        let _ = InvalidateRect(Some(ui.trend), None, false);
     }
 }
 
