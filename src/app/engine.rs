@@ -1,0 +1,316 @@
+//! Background engine loop, cleaning execution and update worker threads.
+
+use super::shared::post_to_ui;
+use super::*;
+
+pub(super) fn spawn_engine(shared: Arc<Shared>) {
+    if let Err(err) = thread::Builder::new()
+        .name("dalbear-engine".into())
+        .spawn(move || engine_loop(shared))
+    {
+        log::error(&format!("정리 엔진 스레드 시작 실패: {err}"));
+    }
+}
+
+fn engine_loop(shared: Arc<Shared>) {
+    let start = Instant::now();
+    let mut sampler = Sampler::new();
+    let _ = sampler.sample(); // prime PDH counters
+    let mut sched = SchedulerState::new(0);
+    let mut next_tick = Instant::now();
+    let mut last_auto_check: Option<u64> = None;
+
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if let Some(req) = shared.take_clean_request() {
+            run_clean(&shared, &mut sched, &start, req.kind, req.manual);
+            next_tick = Instant::now();
+            continue;
+        }
+
+        if shared.update_check_requested.swap(false, Ordering::SeqCst) && shared.begin_update_work()
+        {
+            spawn_update_check(shared.clone(), true);
+        }
+
+        if shared.take_history_clear_request() {
+            let result = clear_history_with(&shared, history::save);
+            if let Err(err) = &result {
+                log::error(&format!("정리 기록 저장 실패: {err}"));
+            }
+            *shared
+                .history_clear_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(result);
+            post_to_ui(&shared, WM_APP_HISTORY_CLEARED, 0, 0);
+        }
+
+        if Instant::now() >= next_tick {
+            next_tick = Instant::now() + Duration::from_secs(1);
+            let metrics = sampler.sample();
+            *shared.metrics.lock().unwrap_or_else(|e| e.into_inner()) = metrics;
+            post_to_ui(&shared, WM_APP_METRICS, 0, 0);
+
+            let cfg = shared
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let now_secs = start.elapsed().as_secs();
+
+            let auto_relevant = cfg.auto_clean.physical_percent_enabled
+                || cfg.auto_clean.pagefile_percent_enabled
+                || cfg.auto_clean.working_set_percent_enabled
+                || cfg.auto_clean.interval_enabled
+                || cfg.auto_clean.cache_purge_enabled;
+            if !shared.is_auto_paused() && auto_relevant {
+                let fullscreen =
+                    cfg.auto_clean.skip_fullscreen && scheduler::is_fullscreen_foreground();
+                let action = scheduler::evaluate(
+                    &cfg.auto_clean,
+                    &metrics,
+                    now_secs,
+                    &sched,
+                    fullscreen,
+                    cfg.targets.any_enabled(),
+                );
+                let run = match action {
+                    CleanAction::Full => Some((CleanKind::Full, false)),
+                    CleanAction::CachePurge => Some((CleanKind::CachePurge, false)),
+                    CleanAction::None => None,
+                };
+                if let Some((kind, manual)) = run {
+                    run_clean(&shared, &mut sched, &start, kind, manual);
+                    next_tick = Instant::now();
+                    continue;
+                }
+            }
+
+            if cfg.general.auto_check_updates {
+                let due = match last_auto_check {
+                    None => now_secs >= 3,
+                    Some(t) => now_secs.saturating_sub(t) >= updater::UPDATE_RECHECK_SECS,
+                };
+                if due && shared.begin_update_work() {
+                    last_auto_check = Some(now_secs);
+                    spawn_update_check(shared.clone(), false);
+                }
+            }
+        }
+
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let pending = shared
+            .clean_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.is_some() || shared.update_check_requested.load(Ordering::SeqCst) {
+            drop(pending);
+            continue;
+        }
+        let wait = next_tick.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            drop(pending);
+            continue;
+        }
+        let guard = match shared.clean_cv.wait_timeout(pending, wait) {
+            Ok((guard, _)) => guard,
+            Err(err) => err.into_inner().0,
+        };
+        drop(guard);
+    }
+}
+
+fn run_clean(
+    shared: &Shared,
+    sched: &mut SchedulerState,
+    start: &Instant,
+    kind: CleanKind,
+    manual: bool,
+) {
+    {
+        let _guard = shared
+            .clean_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shared.cleaning.store(true, Ordering::SeqCst);
+    }
+    let targets = shared
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .targets
+        .clone();
+    post_to_ui(shared, WM_APP_CLEAN_START, usize::from(manual), 0);
+
+    let report = match kind {
+        CleanKind::Full => cleaner::run_full(&targets),
+        CleanKind::CachePurge => cleaner::run_cache_purge(),
+    };
+
+    let now = start.elapsed().as_secs();
+    match kind {
+        CleanKind::Full => {
+            if manual {
+                sched.on_manual_clean(now);
+            } else {
+                sched.on_full_clean(now);
+            }
+        }
+        CleanKind::CachePurge => sched.on_cache_purge(now),
+    }
+
+    let kind_label = match kind {
+        CleanKind::Full => "전체",
+        CleanKind::CachePurge => "스탠바이 캐시",
+    };
+    let mode = if manual { "수동" } else { "자동" };
+    log::info(&format!(
+        "{mode} 정리({kind_label}) 완료: {}, {}ms, 성공 [{}], 실패 [{}]",
+        format_freed_phrase(report.freed_bytes),
+        report.duration_ms,
+        report.succeeded.join(", "),
+        report.failed.join(", ")
+    ));
+
+    let record = history::record_from_report(&report, manual, local_datetime());
+    let snapshot = shared.record_clean(record);
+    if let Err(err) = history::save(&snapshot) {
+        log::warn(&format!("정리 기록 저장 실패: {err}"));
+    }
+
+    *shared.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    {
+        let _guard = shared
+            .clean_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shared.cleaning.store(false, Ordering::SeqCst);
+    }
+    post_to_ui(shared, WM_APP_CLEAN_DONE, usize::from(manual), 0);
+}
+
+fn spawn_update_check(shared: Arc<Shared>, manual: bool) {
+    let worker_shared = shared.clone();
+    let spawned = thread::Builder::new()
+        .name("dalbear-update-check".into())
+        .spawn(move || update_check_worker(worker_shared, manual));
+    if spawned.is_err() {
+        log::error("업데이트 확인 스레드 시작 실패");
+        if manual {
+            *shared
+                .update_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = UpdateState::Failed {
+                message: "업데이트 확인 스레드를 시작하지 못했습니다".into(),
+            };
+            post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+        }
+        shared.update_busy.store(false, Ordering::SeqCst);
+    }
+}
+
+fn update_check_worker(shared: Arc<Shared>, manual: bool) {
+    if manual {
+        *shared
+            .update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = UpdateState::Checking;
+        post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+    }
+    let current = updater::current_version();
+    match updater::check_for_update(&current) {
+        Ok(Some(update)) => {
+            *shared
+                .update_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = UpdateState::Available(update);
+            post_to_ui(&shared, WM_APP_UPDATE, 1, 0);
+        }
+        Ok(None) => {
+            {
+                let mut state = shared
+                    .update_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if manual || !matches!(*state, UpdateState::Available(_)) {
+                    *state = UpdateState::UpToDate { version: current };
+                }
+            }
+            post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+        }
+        Err(err) => {
+            log::warn(&format!("업데이트 확인 실패: {err}"));
+            if manual {
+                *shared
+                    .update_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = UpdateState::Failed { message: err };
+                post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+            }
+        }
+    }
+    shared.update_busy.store(false, Ordering::SeqCst);
+}
+
+pub(super) fn spawn_install_update(shared: Arc<Shared>, update: AvailableUpdate) {
+    let worker_shared = shared.clone();
+    let spawned = thread::Builder::new()
+        .name("dalbear-update-install".into())
+        .spawn(move || install_update_worker(worker_shared, update));
+    if spawned.is_err() {
+        log::error("업데이트 설치 스레드 시작 실패");
+        fail_install(&shared, "업데이트 설치 스레드를 시작하지 못했습니다".into());
+    }
+}
+
+fn install_update_worker(shared: Arc<Shared>, update: AvailableUpdate) {
+    let prepared = match updater::download_and_verify(&update, &updater::update_dir()) {
+        Ok(path) => path,
+        Err(err) => {
+            log::error(&format!("업데이트 다운로드 실패: {err}"));
+            fail_install(&shared, err);
+            return;
+        }
+    };
+
+    *shared
+        .update_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = UpdateState::Installing {
+        version: update.version.clone(),
+    };
+    post_to_ui(&shared, WM_APP_UPDATE, 0, 0);
+
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            fail_install(&shared, format!("실행 파일 경로를 찾을 수 없습니다: {err}"));
+            return;
+        }
+    };
+    match updater::apply_update(&prepared, &exe, env!("CARGO_PKG_VERSION")) {
+        Ok(()) => {
+            log::info("업데이트 적용 완료, 새 버전 시작");
+            post_to_ui(&shared, WM_APP_UPDATE_EXIT, 0, 0);
+        }
+        Err(err) => {
+            log::error(&format!("업데이트 적용 실패: {err}"));
+            fail_install(&shared, err);
+        }
+    }
+}
+
+fn fail_install(shared: &Shared, message: String) {
+    *shared
+        .update_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = UpdateState::Failed { message };
+    shared.update_busy.store(false, Ordering::SeqCst);
+    post_to_ui(shared, WM_APP_UPDATE, 2, 0);
+}

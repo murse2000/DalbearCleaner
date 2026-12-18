@@ -1,0 +1,270 @@
+//! Main window creation, WndProc and message loop.
+
+use super::*;
+
+pub(super) fn confirm(hwnd: HWND, text: &str, title: &str) -> bool {
+    let text_w = wide(text);
+    let title_w = wide(title);
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    }
+}
+
+unsafe extern "system" fn main_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            if !cs.is_null() {
+                let app_ptr = (*cs).lpCreateParams as *mut App;
+                if !app_ptr.is_null() {
+                    let app = &mut *app_ptr;
+                    app.hwnd = hwnd;
+                    app.shared.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if app_ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let app = &mut *app_ptr;
+
+        match msg {
+            WM_CREATE => app.on_create(),
+            WM_COMMAND => {
+                app.on_command(wparam, lparam);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                if (wparam.0 as u32) & 0xFFFF == SIZE_MINIMIZED {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                app.shared.shutdown.store(true, Ordering::SeqCst);
+                app.shared.wake();
+                app.tray.remove();
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                app.on_timer(wparam.0);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = (wparam.0 & 0xFFFF) as u32;
+                let rect = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                ui::layout(&mut app.ui, dpi);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                FillRect(hdc, &rc, app.ui.bg_brush);
+                LRESULT(1)
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                SetBkMode(hdc, TRANSPARENT);
+                SetBkColor(hdc, ui::COLOR_BG);
+                SetTextColor(hdc, ui::COLOR_TEXT);
+                LRESULT(app.ui.bg_brush.0 as isize)
+            }
+            WM_DRAWITEM => {
+                let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                if dis.CtlType == ODT_BUTTON {
+                    ui::draw_nav_item(&app.ui, dis);
+                }
+                LRESULT(1)
+            }
+            WM_NEXTDLGCTL => {
+                // Dialog navigation (Tab/Shift+Tab) from IsDialogMessageW.
+                // lParam != 0: wParam is the target HWND; lParam == 0:
+                // wParam == 0 -> next tabstop, otherwise previous.
+                if lparam.0 != 0 {
+                    let target = HWND(wparam.0 as *mut c_void);
+                    if !target.0.is_null() {
+                        let _ = SetFocus(Some(target));
+                    }
+                } else {
+                    let forward = wparam.0 == 0;
+                    let _ = ui::focus_next_control(hwnd, forward);
+                }
+                LRESULT(0)
+            }
+            WM_APP_TRAY => {
+                let raw = lparam.0 as usize;
+                let event = (raw & 0xFFFF) as u32;
+                let icon_id = ((raw >> 16) & 0xFFFF) as u32;
+                if icon_id == tray::TRAY_ICON_ID {
+                    let x = (wparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    tray::handle_tray_event(app, event, x, y);
+                }
+                LRESULT(0)
+            }
+            WM_APP_METRICS => {
+                app.on_metrics();
+                LRESULT(0)
+            }
+            WM_APP_CLEAN_START => {
+                app.on_clean_start((wparam.0 & 1) != 0);
+                LRESULT(0)
+            }
+            WM_APP_CLEAN_DONE => {
+                app.on_clean_done((wparam.0 & 1) != 0);
+                LRESULT(0)
+            }
+            WM_APP_UPDATE => {
+                app.on_update_message(wparam.0 as u32);
+                LRESULT(0)
+            }
+            WM_APP_UPDATE_EXIT => {
+                app.exit_app();
+                LRESULT(0)
+            }
+            WM_APP_AUTOSTART_DONE => {
+                app.on_autostart_done();
+                LRESULT(0)
+            }
+            WM_APP_HISTORY_CLEARED => {
+                app.on_history_cleared();
+                LRESULT(0)
+            }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    app.shared.shutdown.store(true, Ordering::SeqCst);
+                    app.tray.remove();
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => {
+                if app.show_request_msg != 0 && msg == app.show_request_msg {
+                    app.show_window();
+                    LRESULT(0)
+                } else if app.taskbar_created_msg != 0 && msg == app.taskbar_created_msg {
+                    app.readd_tray();
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+        }
+    }
+}
+
+pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i32 {
+    let hinst = unsafe {
+        GetModuleHandleW(None)
+            .map(|m| HINSTANCE(m.0))
+            .unwrap_or_default()
+    };
+    ui::register_classes(hinst);
+
+    let class_name = w!("DalbearCleanerMainWindow");
+    let icon = unsafe {
+        LoadIconW(Some(hinst), PCWSTR(std::ptr::without_provenance::<u16>(1))).unwrap_or_default()
+    };
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(main_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: icon,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        hbrBackground: HBRUSH::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: class_name,
+        hIconSm: icon,
+    };
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        log::error("메인 창 클래스 등록 실패");
+        return 1;
+    }
+
+    let app = Box::new(App::new(config, args, startup_warning, history::load()));
+    let app_ptr = Box::into_raw(app);
+
+    let created = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("DalbearCleaner"),
+            ui::main_window_style(),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            640,
+            720,
+            None,
+            None,
+            Some(hinst),
+            Some(app_ptr as *const c_void),
+        )
+    };
+    let hwnd = match created {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            log::error(&format!("메인 창 생성 실패: {err}"));
+            unsafe {
+                drop(Box::from_raw(app_ptr));
+            }
+            return 1;
+        }
+    };
+
+    let mut msg = MSG::default();
+    let code = loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 == 0 {
+            break msg.wParam.0 as i32;
+        }
+        if ret.0 == -1 {
+            break 1;
+        }
+        // Tab/Shift+Tab and arrow-key navigation between child controls.
+        if unsafe { IsDialogMessageW(hwnd, &msg) }.as_bool() {
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    };
+
+    unsafe {
+        drop(Box::from_raw(app_ptr));
+    }
+    code
+}
