@@ -62,8 +62,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
-const LOGICAL_WIDTH: i32 = 480;
-const LOGICAL_HEIGHT: i32 = 600;
+const LOGICAL_WIDTH: i32 = 440;
+const LOGICAL_HEIGHT: i32 = 520;
 
 const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
@@ -146,13 +146,13 @@ pub struct Fonts {
 impl Fonts {
     fn create(dpi: u32) -> Self {
         Self {
-            title: make_font(17, FW_BOLD.0 as i32, dpi),
-            group: make_font(14, FW_SEMIBOLD.0 as i32, dpi),
-            body: make_font(13, FW_NORMAL.0 as i32, dpi),
+            title: make_font(16, FW_BOLD.0 as i32, dpi),
+            group: make_font(13, FW_SEMIBOLD.0 as i32, dpi),
+            body: make_font(12, FW_NORMAL.0 as i32, dpi),
             small: make_font(11, FW_NORMAL.0 as i32, dpi),
-            button: make_font(16, FW_BOLD.0 as i32, dpi),
-            big: make_font(46, FW_BOLD.0 as i32, dpi),
-            nav: make_font(14, FW_BOLD.0 as i32, dpi),
+            button: make_font(15, FW_BOLD.0 as i32, dpi),
+            big: make_font(38, FW_BOLD.0 as i32, dpi),
+            nav: make_font(13, FW_BOLD.0 as i32, dpi),
         }
     }
 
@@ -494,13 +494,13 @@ pub fn create(parent: HWND) -> Ui {
         ),
         lbl_night_note: make_label(
             parent,
-            "시작 시각부터 전환 시간 동안 목표 색온도로 서서히 변하고, 종료 시각 전 전환 시간 동안 낮 색온도로 돌아옵니다.\n자정을 넘기는 일정(예: 19:00–07:00)도 지원하며, 시작과 종료가 같으면 항상 적용합니다.",
+            "시작 시각부터 전환 시간 동안 목표 색온도로 서서히 변하고, 종료 시각 전 전환 시간 동안 원래 색으로 돌아옵니다.\n자정을 넘기는 일정과 시작=종료(항상 적용)를 지원합니다.",
             SS_LEFT,
             hinst,
         ),
         lbl_night_note2: make_label(
             parent,
-            "숫자가 낮을수록 더 따뜻한 색입니다. 낮 시간대에는 기본 색온도(6500K)를 유지합니다.\n기능을 끄거나 프로그램을 종료하면 원래 화면 색으로 복원됩니다.",
+            "숫자가 낮을수록 더 따뜻한 색입니다.\n낮 시간대·기능 끄기·종료 시 원래 화면 색으로 복원됩니다.",
             SS_LEFT,
             hinst,
         ),
@@ -548,7 +548,7 @@ pub fn create(parent: HWND) -> Ui {
         chk_modified: make_checkbox(parent, "수정된 페이지 목록 *", ID_CHK_MODIFIED, hinst),
         lbl_targets_note: make_label(
             parent,
-            "* 표시 항목은 시스템 전체 캐시를 비워 일부 앱이 잠시 느려질 수 있습니다.",
+            "* 표시 항목은 전체 캐시를 비워 앱이 느려질 수 있습니다.",
             SS_LEFT,
             hinst,
         ),
@@ -1026,31 +1026,31 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     }
     let combo_h = 260;
 
-    place_rect(ui.nav_home, 16, 12, 88, 32, dpi);
-    place_rect(ui.nav_history, 110, 12, 88, 32, dpi);
-    place_rect(ui.nav_night, 204, 12, 88, 32, dpi);
-    place_rect(ui.nav_settings, 298, 12, 88, 32, dpi);
+    place_rect(ui.nav_home, 12, 8, 98, 28, dpi);
+    place_rect(ui.nav_history, 118, 8, 98, 28, dpi);
+    place_rect(ui.nav_night, 224, 8, 98, 28, dpi);
+    place_rect(ui.nav_settings, 330, 8, 98, 28, dpi);
 
     // Home page.
-    place_rect(ui.home_heading, 24, 64, 280, 24, dpi);
-    place_rect(ui.admin_label, 300, 67, 156, 20, dpi);
-    place_rect(ui.meter, 24, 92, 432, 112, dpi);
-    place_rect(ui.trend, 24, 210, 432, 54, dpi);
-    let row_y = [274, 306, 338, 370];
+    place_rect(ui.home_heading, 20, 42, 250, 22, dpi);
+    place_rect(ui.admin_label, 274, 45, 146, 18, dpi);
+    place_rect(ui.meter, 20, 68, 400, 90, dpi);
+    place_rect(ui.trend, 20, 162, 400, 96, dpi);
+    let row_y = [264, 288, 312, 336];
     for (i, y) in row_y.into_iter().enumerate() {
-        place_rect(ui.metric_names[i], 24, y, 140, 22, dpi);
-        place_rect(ui.metric_values[i], 150, y, 306, 22, dpi);
+        place_rect(ui.metric_names[i], 20, y, 112, 20, dpi);
+        place_rect(ui.metric_values[i], 132, y, 288, 20, dpi);
     }
-    place_rect(ui.btn_clean, 24, 400, 432, 44, dpi);
-    place_rect(ui.last_report, 24, 450, 432, 22, dpi);
-    place_rect(ui.tray_hint, 24, 482, 432, 20, dpi);
-    place_rect(ui.footer_hint, 24, 508, 432, 18, dpi);
-    place_rect(ui.pause_label, 24, 534, 432, 20, dpi);
+    place_rect(ui.btn_clean, 20, 364, 400, 38, dpi);
+    place_rect(ui.last_report, 20, 406, 400, 20, dpi);
+    place_rect(ui.tray_hint, 20, 428, 400, 18, dpi);
+    place_rect(ui.footer_hint, 20, 448, 400, 18, dpi);
+    place_rect(ui.pause_label, 20, 468, 400, 18, dpi);
 
     // History page.
-    place_rect(ui.history_summary, 24, 64, 432, 22, dpi);
-    place_rect(ui.history_list, 24, 96, 432, 420, dpi);
-    place_rect(ui.btn_history_clear, 24, 528, 128, 32, dpi);
+    place_rect(ui.history_summary, 20, 42, 400, 20, dpi);
+    place_rect(ui.history_list, 20, 66, 400, 408, dpi);
+    place_rect(ui.btn_history_clear, 20, 480, 120, 28, dpi);
     if !ui.history_list.0.is_null() {
         for (index, width) in history_column_widths(dpi).into_iter().enumerate() {
             unsafe {
@@ -1065,27 +1065,27 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     }
 
     // Night color page.
-    place_rect(ui.night_heading, 24, 64, 432, 24, dpi);
-    place_rect(ui.grp_night, 16, 96, 448, 360, dpi);
-    place_rect(ui.chk_night_enabled, 28, 122, 424, 22, dpi);
-    place_rect(ui.lbl_night_kelvin, 28, 159, 124, 20, dpi);
-    move_control(ui.cmb_night_kelvin, 160, 155, 140, combo_h, dpi);
-    place_rect(ui.lbl_night_start, 28, 191, 64, 20, dpi);
-    move_control(ui.cmb_night_start, 100, 187, 100, combo_h, dpi);
-    place_rect(ui.lbl_night_end, 236, 191, 64, 20, dpi);
-    move_control(ui.cmb_night_end, 308, 187, 100, combo_h, dpi);
-    place_rect(ui.lbl_night_transition, 28, 223, 100, 20, dpi);
-    move_control(ui.cmb_night_transition, 160, 219, 120, combo_h, dpi);
-    place_rect(ui.lbl_night_note, 28, 252, 424, 64, dpi);
-    place_rect(ui.lbl_night_note2, 28, 322, 424, 48, dpi);
-    place_rect(ui.lbl_night_note3, 28, 378, 424, 20, dpi);
+    place_rect(ui.night_heading, 20, 42, 400, 22, dpi);
+    place_rect(ui.grp_night, 16, 64, 408, 284, dpi);
+    place_rect(ui.chk_night_enabled, 28, 84, 384, 20, dpi);
+    place_rect(ui.lbl_night_kelvin, 28, 112, 100, 18, dpi);
+    move_control(ui.cmb_night_kelvin, 136, 109, 120, combo_h, dpi);
+    place_rect(ui.lbl_night_start, 28, 142, 58, 18, dpi);
+    move_control(ui.cmb_night_start, 90, 139, 92, combo_h, dpi);
+    place_rect(ui.lbl_night_end, 212, 142, 58, 18, dpi);
+    move_control(ui.cmb_night_end, 274, 139, 92, combo_h, dpi);
+    place_rect(ui.lbl_night_transition, 28, 172, 78, 18, dpi);
+    move_control(ui.cmb_night_transition, 112, 169, 110, combo_h, dpi);
+    place_rect(ui.lbl_night_note, 28, 198, 384, 50, dpi);
+    place_rect(ui.lbl_night_note2, 28, 254, 384, 36, dpi);
+    place_rect(ui.lbl_night_note3, 28, 296, 384, 36, dpi);
 
     // Settings page: three group boxes.
-    place_rect(ui.grp_auto, 16, 62, 448, 174, dpi);
-    place_rect(ui.grp_targets, 16, 242, 448, 144, dpi);
-    place_rect(ui.grp_general, 16, 392, 448, 182, dpi);
+    place_rect(ui.grp_auto, 16, 44, 408, 154, dpi);
+    place_rect(ui.grp_targets, 16, 204, 408, 130, dpi);
+    place_rect(ui.grp_general, 16, 340, 408, 164, dpi);
 
-    let auto_rows = [82, 106, 130, 154, 178, 202];
+    let auto_rows = [64, 86, 108, 130, 152, 174];
     for (chk, cmb, lbl, y) in [
         (
             ui.chk_physical,
@@ -1112,20 +1112,20 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
             auto_rows[3],
         ),
     ] {
-        place_rect(chk, 28, y, 118, 22, dpi);
-        move_control(cmb, 150, y - 2, 74, combo_h, dpi);
-        place_rect(lbl, 232, y + 1, 200, 20, dpi);
+        place_rect(chk, 28, y, 110, 20, dpi);
+        move_control(cmb, 140, y - 2, 64, combo_h, dpi);
+        place_rect(lbl, 210, y + 1, 190, 18, dpi);
     }
     let cache_y = auto_rows[4];
-    place_rect(ui.chk_cache_purge, 28, cache_y, 130, 22, dpi);
-    place_rect(ui.lbl_cache_prefix, 160, cache_y + 1, 46, 20, dpi);
-    move_control(ui.cmb_cache_min, 204, cache_y - 2, 78, combo_h, dpi);
-    place_rect(ui.lbl_cache_mid, 288, cache_y + 1, 48, 20, dpi);
-    move_control(ui.cmb_free_max, 336, cache_y - 2, 86, combo_h, dpi);
-    place_rect(ui.chk_fullscreen, 28, auto_rows[5], 424, 22, dpi);
+    place_rect(ui.chk_cache_purge, 28, cache_y, 118, 20, dpi);
+    place_rect(ui.lbl_cache_prefix, 146, cache_y + 1, 42, 18, dpi);
+    move_control(ui.cmb_cache_min, 188, cache_y - 2, 76, combo_h, dpi);
+    place_rect(ui.lbl_cache_mid, 266, cache_y + 1, 38, 18, dpi);
+    move_control(ui.cmb_free_max, 306, cache_y - 2, 84, combo_h, dpi);
+    place_rect(ui.chk_fullscreen, 28, auto_rows[5], 384, 20, dpi);
 
     // Group 2 (targets): two columns.
-    let target_rows = [264, 288, 312, 336];
+    let target_rows = [224, 246, 268, 290];
     let left = [
         ui.chk_file_cache,
         ui.chk_ws_target,
@@ -1134,23 +1134,23 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     ];
     let right = [ui.chk_combine, ui.chk_standby_list, ui.chk_modified];
     for (i, y) in target_rows.into_iter().enumerate() {
-        place_rect(left[i], 28, y, 204, 22, dpi);
+        place_rect(left[i], 28, y, 180, 20, dpi);
         if let Some(&hwnd) = right.get(i) {
-            place_rect(hwnd, 244, y, 208, 22, dpi);
+            place_rect(hwnd, 220, y, 192, 20, dpi);
         }
     }
-    place_rect(ui.lbl_targets_note, 28, 360, 424, 18, dpi);
+    place_rect(ui.lbl_targets_note, 28, 312, 384, 16, dpi);
 
     // Group 3 (general).
-    place_rect(ui.lbl_tray_click, 28, 415, 150, 20, dpi);
-    move_control(ui.cmb_tray_click, 182, 412, 160, combo_h, dpi);
-    place_rect(ui.chk_autostart, 28, 438, 420, 22, dpi);
-    place_rect(ui.chk_auto_update, 28, 462, 420, 22, dpi);
-    place_rect(ui.chk_hotkey, 28, 486, 420, 22, dpi);
-    place_rect(ui.lbl_version, 28, 518, 140, 20, dpi);
-    place_rect(ui.btn_defaults, 214, 512, 100, 30, dpi);
-    place_rect(ui.btn_update, 322, 512, 126, 30, dpi);
-    place_rect(ui.lbl_update_status, 28, 548, 420, 20, dpi);
+    place_rect(ui.lbl_tray_click, 28, 362, 124, 18, dpi);
+    move_control(ui.cmb_tray_click, 154, 359, 136, combo_h, dpi);
+    place_rect(ui.chk_autostart, 28, 384, 384, 20, dpi);
+    place_rect(ui.chk_auto_update, 28, 406, 384, 20, dpi);
+    place_rect(ui.chk_hotkey, 28, 428, 384, 20, dpi);
+    place_rect(ui.lbl_version, 28, 454, 110, 18, dpi);
+    place_rect(ui.btn_defaults, 180, 448, 88, 28, dpi);
+    place_rect(ui.btn_update, 276, 448, 134, 28, dpi);
+    place_rect(ui.lbl_update_status, 28, 480, 384, 18, dpi);
 
     unsafe {
         let _ = InvalidateRect(Some(ui.meter), None, false);

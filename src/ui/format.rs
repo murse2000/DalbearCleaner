@@ -74,9 +74,9 @@ pub fn tray_hint_text(action: TrayClickAction) -> &'static str {
     }
 }
 
-/// ListView column widths (logical: 120/70/80/130 = 400) scaled for DPI.
+/// ListView column widths (logical: 112/68/70/120 = 370) scaled for DPI.
 pub fn history_column_widths(dpi: u32) -> [i32; 4] {
-    [120, 70, 80, 130].map(|w| scale_logical(w, dpi))
+    [112, 68, 70, 120].map(|w| scale_logical(w, dpi))
 }
 
 #[cfg(test)]
@@ -98,11 +98,11 @@ mod tests {
     #[test]
     fn history_column_widths_scale_with_dpi_and_fit_client() {
         let w96 = history_column_widths(96);
-        assert_eq!(w96, [120, 70, 80, 130]);
+        assert_eq!(w96, [112, 68, 70, 120]);
         let w120 = history_column_widths(120);
-        assert_eq!(w120, [150, 88, 100, 163]);
-        assert!(w96.iter().sum::<i32>() <= 432 - 20);
-        assert!(w120.iter().sum::<i32>() <= scale_logical(432, 120) - 25);
+        assert_eq!(w120, [140, 85, 88, 150]);
+        assert!(w96.iter().sum::<i32>() <= 400 - 20);
+        assert!(w120.iter().sum::<i32>() <= scale_logical(400, 120) - 25);
     }
 
     #[test]
