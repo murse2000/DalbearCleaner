@@ -1,0 +1,842 @@
+//! Clipboard history model, DPAPI-encrypted persistence and pure helpers.
+
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Security::Cryptography::{
+    CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData,
+};
+use windows::core::PCWSTR;
+
+pub const MAX_ITEM_CHARS: usize = 100_000;
+pub const MAX_FILES: usize = 1000;
+pub const MAX_PLAINTEXT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const FILE_MAGIC: &[u8] = b"DBCL1";
+const PREVIEW_CHARS: usize = 80;
+const DETAIL_CHARS: usize = 96;
+const DAY_SECS: u64 = 24 * 60 * 60;
+const CHOSUNG: [char; 19] = [
+    'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ',
+    'ㅌ', 'ㅍ', 'ㅎ',
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipKind {
+    Text,
+    Link,
+    Files,
+}
+
+impl ClipKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "텍스트",
+            Self::Link => "링크",
+            Self::Files => "파일",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipItem {
+    pub id: u64,
+    pub kind: ClipKind,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub time: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardHistory {
+    pub items: Vec<ClipItem>,
+    pub next_id: u64,
+}
+
+impl ClipboardHistory {
+    fn allocate_id(&mut self) -> u64 {
+        if self.next_id == 0 {
+            self.next_id = self
+                .items
+                .iter()
+                .map(|i| i.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    /// Record copied text (links are classified automatically). Returns false for empty text.
+    pub fn push_text(&mut self, text: &str, time: &str, now: u64) -> bool {
+        let text = sanitize_text(text);
+        if text.trim().is_empty() {
+            return false;
+        }
+        let kind = if is_url(&text) {
+            ClipKind::Link
+        } else {
+            ClipKind::Text
+        };
+        self.push(ClipItem {
+            id: 0,
+            kind,
+            text,
+            files: Vec::new(),
+            created_at: now,
+            time: time.to_string(),
+            pinned: false,
+        });
+        true
+    }
+
+    /// Record copied file paths. Returns false when there are no usable paths.
+    pub fn push_files(&mut self, files: &[String], time: &str, now: u64) -> bool {
+        let files: Vec<String> = files
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .take(MAX_FILES)
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            return false;
+        }
+        self.push(ClipItem {
+            id: 0,
+            kind: ClipKind::Files,
+            text: String::new(),
+            files,
+            created_at: now,
+            time: time.to_string(),
+            pinned: false,
+        });
+        true
+    }
+
+    fn push(&mut self, mut item: ClipItem) {
+        let mut pinned = item.pinned;
+        if let Some(pos) = self
+            .items
+            .iter()
+            .position(|it| it.kind == item.kind && it.text == item.text && it.files == item.files)
+        {
+            let old = self.items.remove(pos);
+            pinned = old.pinned;
+        }
+        item.pinned = pinned;
+        item.id = self.allocate_id();
+        self.items.insert(0, item);
+    }
+
+    /// Drop expired unpinned items and trim the total count to `max_items`
+    /// (pinned items are never removed automatically).
+    pub fn prune(&mut self, now: u64, retention_days: u32, max_items: u32) {
+        if retention_days > 0 {
+            let limit = retention_days as u64 * DAY_SECS;
+            self.items
+                .retain(|it| it.pinned || now.saturating_sub(it.created_at) < limit);
+        }
+        let max_items = max_items as usize;
+        while self.items.len() > max_items {
+            match self.items.iter().rposition(|it| !it.pinned) {
+                Some(pos) => {
+                    self.items.remove(pos);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Remove the oldest unpinned items until the serialized JSON fits `max_bytes`.
+    pub fn trim_to_budget(&mut self, max_bytes: usize) -> bool {
+        let mut removed = false;
+        loop {
+            let len = serialized_len(self);
+            if len <= max_bytes {
+                break;
+            }
+            let excess = len - max_bytes;
+            // Estimate how many of the oldest unpinned items cover the excess so
+            // the history is usually re-serialized only once or twice.
+            let mut freed = 0usize;
+            let mut count = 0usize;
+            for item in self.items.iter().rev().filter(|it| !it.pinned) {
+                freed += item_estimate(item);
+                count += 1;
+                if freed >= excess {
+                    break;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            let mut to_remove = count;
+            let mut index = self.items.len();
+            while to_remove > 0 && index > 0 {
+                index -= 1;
+                if !self.items[index].pinned {
+                    self.items.remove(index);
+                    to_remove -= 1;
+                    removed = true;
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn enforce_budget(&mut self) -> bool {
+        self.trim_to_budget(MAX_PLAINTEXT_BYTES)
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) -> Option<bool> {
+        let item = self.items.iter_mut().find(|it| it.id == id)?;
+        item.pinned = !item.pinned;
+        Some(item.pinned)
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.items.len();
+        self.items.retain(|it| it.id != id);
+        self.items.len() != before
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn item(&self, id: u64) -> Option<&ClipItem> {
+        self.items.iter().find(|it| it.id == id)
+    }
+
+    /// Item ids matching `query`, newest first. A pure consonant query uses
+    /// Korean chosung search (`ㄱㅈㅅ` matches `견적서`).
+    pub fn filtered_ids(&self, query: &str) -> Vec<u64> {
+        let query = query.trim();
+        if query.is_empty() {
+            return self.items.iter().map(|it| it.id).collect();
+        }
+        self.items
+            .iter()
+            .filter(|it| matches_query(it, query))
+            .map(|it| it.id)
+            .collect()
+    }
+
+    fn normalize_after_load(&mut self) {
+        let max_id = self.items.iter().map(|i| i.id).max().unwrap_or(0);
+        if self.next_id <= max_id {
+            self.next_id = max_id.saturating_add(1);
+        }
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.items.retain(|it| seen.insert(it.id));
+    }
+}
+
+fn item_estimate(item: &ClipItem) -> usize {
+    let files: usize = item.files.iter().map(|path| path.len() + 4).sum();
+    item.text.len() + files + 96
+}
+
+fn serialized_len(history: &ClipboardHistory) -> usize {
+    serde_json::to_vec(history)
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn sanitize_text(text: &str) -> String {
+    let cleaned: String = text.chars().filter(|&c| c != '\0').collect();
+    if cleaned.chars().count() <= MAX_ITEM_CHARS {
+        cleaned
+    } else {
+        cleaned.chars().take(MAX_ITEM_CHARS).collect()
+    }
+}
+
+pub fn is_url(text: &str) -> bool {
+    let t = text.trim();
+    if t.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    let rest = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
+}
+
+pub fn chosung(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            let code = ch as u32;
+            if (0xAC00..=0xD7A3).contains(&code) {
+                CHOSUNG[((code - 0xAC00) / 588) as usize]
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+pub fn query_is_chosung(query: &str) -> bool {
+    let mut any = false;
+    for ch in query.chars().filter(|c| !c.is_whitespace()) {
+        if !('ㄱ'..='ㅎ').contains(&ch) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+fn haystack(item: &ClipItem) -> String {
+    if item.kind == ClipKind::Files {
+        item.files.join("\n")
+    } else {
+        item.text.clone()
+    }
+}
+
+pub fn matches_query(item: &ClipItem, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let haystack = haystack(item);
+    if query_is_chosung(query) {
+        let needle: String = query.chars().filter(|c| !c.is_whitespace()).collect();
+        let hay: String = chosung(&haystack)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        hay.contains(&needle)
+    } else {
+        haystack.to_lowercase().contains(&query.to_lowercase())
+    }
+}
+
+pub fn file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn truncate_display(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// One-line list column text.
+pub fn preview(item: &ClipItem) -> String {
+    if item.kind == ClipKind::Files {
+        let first = item.files.first().map(|p| file_name(p)).unwrap_or_default();
+        if item.files.len() > 1 {
+            format!(
+                "파일 {}개 · {} 외 {}",
+                item.files.len(),
+                first,
+                item.files.len() - 1
+            )
+        } else {
+            format!("파일 1개 · {first}")
+        }
+    } else {
+        let single = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        truncate_display(&single, PREVIEW_CHARS)
+    }
+}
+
+/// Longer preview shown under the list for the selected item.
+pub fn detail_text(item: &ClipItem) -> String {
+    if item.kind == ClipKind::Files {
+        truncate_display(&item.files.join("  ·  "), DETAIL_CHARS)
+    } else {
+        let single = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        truncate_display(&single, DETAIL_CHARS)
+    }
+}
+
+pub fn display_time(item: &ClipItem, now: u64) -> String {
+    let diff = now.saturating_sub(item.created_at);
+    if diff < 60 {
+        "방금 전".to_string()
+    } else if diff < 3600 {
+        format!("{}분 전", diff / 60)
+    } else if diff < DAY_SECS {
+        format!("{}시간 전", diff / 3600)
+    } else if diff < 2 * DAY_SECS {
+        "어제".to_string()
+    } else {
+        item.time
+            .get(5..16)
+            .map(str::to_string)
+            .unwrap_or_else(|| item.time.clone())
+    }
+}
+
+/// True when any line looks like a payment card number (Luhn) or a Korean
+/// resident registration number. Such clipboard text is not recorded.
+pub fn is_sensitive_text(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        if is_card_line(trimmed) || is_rrn_line(trimmed) {
+            return true;
+        }
+        line.split_whitespace().any(|token| {
+            let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            is_rrn_line(token) || is_card_line(token)
+        })
+    })
+}
+
+fn is_card_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.len() < 13 || line.len() > 32 {
+        return false;
+    }
+    if !line
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '-' || c == ' ')
+    {
+        return false;
+    }
+    let digits: Vec<u32> = line.chars().filter_map(|c| c.to_digit(10)).collect();
+    (13..=19).contains(&digits.len()) && luhn_valid(&digits)
+}
+
+fn luhn_valid(digits: &[u32]) -> bool {
+    let mut sum = 0u32;
+    let parity = digits.len() % 2;
+    for (i, &d) in digits.iter().enumerate() {
+        let mut value = d;
+        if i % 2 == parity {
+            value *= 2;
+            if value > 9 {
+                value -= 9;
+            }
+        }
+        sum += value;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn is_rrn_line(line: &str) -> bool {
+    let line = line.trim();
+    if let Some((front, back)) = line.split_once('-') {
+        if back.contains('-') {
+            return false;
+        }
+        return front.len() == 6
+            && back.len() == 7
+            && front.bytes().all(|b| b.is_ascii_digit())
+            && back.bytes().all(|b| b.is_ascii_digit())
+            && valid_rrn_parts(front, back);
+    }
+    if line.len() == 13 && line.bytes().all(|b| b.is_ascii_digit()) {
+        return valid_rrn_parts(&line[..6], &line[6..]);
+    }
+    false
+}
+
+fn valid_rrn_parts(front: &str, back: &str) -> bool {
+    let month: u32 = front[2..4].parse().unwrap_or(0);
+    let day: u32 = front[4..6].parse().unwrap_or(0);
+    let gender = back.as_bytes().first().copied().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day) && (b'1'..=b'8').contains(&gender)
+}
+
+pub fn history_path() -> PathBuf {
+    crate::config::data_dir().join("clipboard.bin")
+}
+
+pub fn load() -> ClipboardHistory {
+    let path = history_path();
+    match load_from(&path) {
+        Ok(history) => history,
+        Err(err) => {
+            if path.exists() {
+                crate::log::warn(&format!("클립보드 기록을 불러오지 못했습니다: {err}"));
+            }
+            ClipboardHistory::default()
+        }
+    }
+}
+
+pub fn load_from(path: &Path) -> Result<ClipboardHistory, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("클립보드 기록 읽기 실패: {e}"))?;
+    let mut limited = file.take(MAX_FILE_BYTES + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("클립보드 기록 읽기 실패: {e}"))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err("클립보드 기록 파일이 너무 큽니다".to_string());
+    }
+    let Some(cipher) = bytes.strip_prefix(FILE_MAGIC) else {
+        return Err("클립보드 기록 파일 형식이 아닙니다".to_string());
+    };
+    let plain = dpapi_unprotect(cipher)?;
+    let text =
+        String::from_utf8(plain).map_err(|_| "클립보드 기록이 UTF-8이 아닙니다".to_string())?;
+    let mut history: ClipboardHistory =
+        serde_json::from_str(&text).map_err(|e| format!("클립보드 기록 파싱 실패: {e}"))?;
+    history.normalize_after_load();
+    Ok(history)
+}
+
+pub fn save(history: &ClipboardHistory) -> Result<(), String> {
+    save_to(&history_path(), history)
+}
+
+pub fn save_to(path: &Path, history: &ClipboardHistory) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("클립보드 기록 폴더 생성 실패: {e}"))?;
+    }
+    let plain =
+        serde_json::to_vec(history).map_err(|e| format!("클립보드 기록 직렬화 실패: {e}"))?;
+    if plain.len() > MAX_PLAINTEXT_BYTES {
+        return Err("클립보드 기록이 너무 큽니다".to_string());
+    }
+    let cipher = dpapi_protect(&plain)?;
+    let mut bytes = Vec::with_capacity(FILE_MAGIC.len() + cipher.len());
+    bytes.extend_from_slice(FILE_MAGIC);
+    bytes.extend_from_slice(&cipher);
+    let tmp = path.with_extension("bin.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("클립보드 기록 파일 쓰기 실패: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("클립보드 기록 파일 교체 실패: {e}"))?;
+    Ok(())
+}
+
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: plain.len() as u32,
+        pbData: plain.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(&input, PCWSTR::null(), None, None, None, 0, &mut output)
+            .map_err(|e| format!("기록 암호화 실패: {e}"))?;
+    }
+    Ok(copy_and_free_blob(&output))
+}
+
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: cipher.len() as u32,
+        pbData: cipher.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(&input, None, None, None, None, 0, &mut output)
+            .map_err(|e| format!("기록 복호화 실패: {e}"))?;
+    }
+    Ok(copy_and_free_blob(&output))
+}
+
+fn copy_and_free_blob(blob: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    let bytes = if blob.pbData.is_null() || blob.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec() }
+    };
+    if !blob.pbData.is_null() {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(blob.pbData as *mut std::ffi::c_void)));
+        }
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_text(text: &str, now: u64) -> ClipItem {
+        ClipItem {
+            id: 1,
+            kind: ClipKind::Text,
+            text: text.to_string(),
+            files: Vec::new(),
+            created_at: now,
+            time: "2026-12-19 10:00".to_string(),
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn push_classifies_links_and_dedupes_keeping_pin() {
+        let mut history = ClipboardHistory::default();
+        assert!(history.push_text("견적서 작성", "2026-12-19 10:00", 100));
+        assert!(history.push_text("https://example.com/a", "2026-12-19 10:01", 101));
+        assert!(!history.push_text("   ", "2026-12-19 10:02", 102));
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].kind, ClipKind::Link);
+        assert_eq!(history.items[1].kind, ClipKind::Text);
+        let first_id = history.items[0].id;
+        let old_id = history.items[1].id;
+        assert_ne!(first_id, old_id);
+        assert_eq!(history.toggle_pin(old_id), Some(true));
+
+        assert!(history.push_text("견적서 작성", "2026-12-19 10:03", 103));
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].text, "견적서 작성");
+        assert!(history.items[0].pinned, "duplicate keeps its pin");
+        assert_eq!(history.items[1].text, "https://example.com/a");
+    }
+
+    #[test]
+    fn push_files_records_paths_and_rejects_empty() {
+        let mut history = ClipboardHistory::default();
+        assert!(!history.push_files(&[], "t", 1));
+        let files = vec![
+            r"C:\Users\me\report.pdf".to_string(),
+            r"D:\data\sheet.xlsx".to_string(),
+        ];
+        assert!(history.push_files(&files, "2026-12-19 10:00", 10));
+        assert_eq!(history.items[0].kind, ClipKind::Files);
+        assert_eq!(history.items[0].files, files);
+        assert!(preview(&history.items[0]).contains("파일 2개"));
+        assert!(preview(&history.items[0]).contains("report.pdf"));
+        assert!(detail_text(&history.items[0]).contains("sheet.xlsx"));
+    }
+
+    #[test]
+    fn sanitize_truncates_to_max_chars_and_strips_nul() {
+        let mut history = ClipboardHistory::default();
+        let long = format!("a\0{}", "가".repeat(MAX_ITEM_CHARS + 10));
+        assert!(history.push_text(&long, "t", 1));
+        let text = &history.items[0].text;
+        assert!(!text.contains('\0'));
+        assert_eq!(text.chars().count(), MAX_ITEM_CHARS);
+    }
+
+    #[test]
+    fn prune_drops_expired_unpinned_and_keeps_pinned() {
+        let mut history = ClipboardHistory::default();
+        let now = 300 * DAY_SECS;
+        history.push_text("old unpinned", "t", now - 91 * DAY_SECS);
+        history.push_text("old pinned", "t", now - 200 * DAY_SECS);
+        history.push_text("fresh", "t", now - 10 * DAY_SECS);
+        let pinned_id = history
+            .items
+            .iter()
+            .find(|i| i.text == "old pinned")
+            .unwrap()
+            .id;
+        history.toggle_pin(pinned_id);
+        history.prune(now, 90, 1000);
+        let texts: Vec<&str> = history.items.iter().map(|i| i.text.as_str()).collect();
+        assert!(texts.contains(&"old pinned"));
+        assert!(texts.contains(&"fresh"));
+        assert!(!texts.contains(&"old unpinned"));
+
+        history.prune(now, 0, 2);
+        assert_eq!(history.items.len(), 2);
+        assert!(history.items.iter().any(|i| i.text == "old pinned"));
+    }
+
+    #[test]
+    fn prune_max_items_removes_oldest_unpinned_first() {
+        let mut history = ClipboardHistory::default();
+        for i in 0..5 {
+            history.push_text(&format!("item {i}"), "t", 100 + i as u64);
+        }
+        // Oldest is "item 0" (lowest created_at, last in list).
+        let oldest_id = history.items.last().unwrap().id;
+        history.toggle_pin(oldest_id);
+        history.prune(u64::MAX / 2, 0, 2);
+        assert_eq!(history.items.len(), 2);
+        assert!(history.items.iter().any(|i| i.id == oldest_id));
+        assert_eq!(history.items[0].text, "item 4");
+    }
+
+    #[test]
+    fn trim_to_budget_removes_oldest_unpinned_until_fit() {
+        let mut history = ClipboardHistory::default();
+        for i in 0..10 {
+            history.push_text(&format!("{i:02}-{}", "x".repeat(60)), "t", i as u64);
+        }
+        let pinned_id = history.items[8].id; // item 01
+        history.toggle_pin(pinned_id);
+        assert!(history.trim_to_budget(500));
+        assert!(serialized_len(&history) <= 500);
+        assert!(history.items.len() < 10);
+        assert!(history.items.iter().any(|i| i.id == pinned_id));
+        assert!(history.items.iter().all(|i| !i.text.starts_with("00-")));
+        assert_eq!(history.items[0].text, format!("09-{}", "x".repeat(60)));
+    }
+
+    #[test]
+    fn chosung_search_matches_and_normal_search_is_case_insensitive() {
+        let mut history = ClipboardHistory::default();
+        history.push_text("견적서 작성", "t", 3);
+        history.push_text("Hello World", "t", 2);
+        history.push_text(r"C:\Docs\견적서.pdf", "t", 1);
+        let ids = history.filtered_ids("ㄱㅈㅅ");
+        assert_eq!(ids.len(), 2);
+        let ids = history.filtered_ids("hello");
+        assert_eq!(ids.len(), 1);
+        let ids = history.filtered_ids("  ");
+        assert_eq!(ids.len(), 3);
+        assert_eq!(chosung("견적서"), "ㄱㅈㅅ");
+        assert!(query_is_chosung("ㄱ ㅈㅅ"));
+        assert!(!query_is_chosung("견적"));
+        assert!(!query_is_chosung("abc"));
+        assert_eq!(history.filtered_ids("없는검색"), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn filtered_ids_matches_file_path_and_name() {
+        let mut history = ClipboardHistory::default();
+        history.push_files(
+            &[r"C:\Users\me\보고서.hwp".to_string()],
+            "2026-12-19 10:00",
+            10,
+        );
+        assert_eq!(history.filtered_ids("보고서").len(), 1);
+        assert_eq!(history.filtered_ids("ㅂㄱㅅ").len(), 1);
+        assert_eq!(history.filtered_ids("users").len(), 1);
+        assert!(history.filtered_ids("없음").is_empty());
+    }
+
+    #[test]
+    fn pin_remove_and_clear_update_history() {
+        let mut history = ClipboardHistory::default();
+        history.push_text("a", "t", 1);
+        history.push_text("b", "t", 2);
+        let id = history.items[0].id;
+        assert_eq!(history.toggle_pin(id), Some(true));
+        assert_eq!(history.toggle_pin(id), Some(false));
+        assert_eq!(history.toggle_pin(999), None);
+        assert!(history.remove(id));
+        assert!(!history.remove(id));
+        assert_eq!(history.items.len(), 1);
+        history.clear();
+        assert!(history.items.is_empty());
+        assert!(history.push_text("c", "t", 3));
+        let next = history.items[0].id;
+        assert!(next > id, "ids keep increasing after clear");
+    }
+
+    #[test]
+    fn sensitive_patterns_detect_cards_and_rrns() {
+        assert!(is_sensitive_text("4532015112830366"));
+        assert!(is_sensitive_text("4532-0151-1283-0366"));
+        assert!(is_sensitive_text("4532 0151 1283 0366"));
+        assert!(is_sensitive_text("900101-1234567"));
+        assert!(is_sensitive_text("9001011234567"));
+        assert!(is_sensitive_text("주민번호 900101-1234567 입니다"));
+        assert!(!is_sensitive_text("1234567890123")); // not Luhn, invalid date? 12/34 invalid
+        assert!(!is_sensitive_text("1234567890123456")); // not Luhn
+        assert!(!is_sensitive_text("https://example.com/1234-5678"));
+        assert!(!is_sensitive_text("2026-12-19 회의록"));
+        assert!(!is_sensitive_text("hello"));
+    }
+
+    #[test]
+    fn url_detection_rules() {
+        assert!(is_url("https://example.com"));
+        assert!(is_url("  http://a.b/c?d=1 "));
+        assert!(!is_url("https://"));
+        assert!(!is_url("https:///path"));
+        assert!(!is_url("ftp://example.com"));
+        assert!(!is_url("https://a b.com"));
+    }
+
+    #[test]
+    fn preview_detail_and_time_formatting() {
+        let mut item = sample_text("line one\nline two   with spaces", 100);
+        assert_eq!(preview(&item), "line one line two with spaces");
+        assert_eq!(detail_text(&item), "line one line two with spaces");
+        let long = "가".repeat(200);
+        item.text = long;
+        assert!(preview(&item).ends_with('…'));
+        assert_eq!(preview(&item).chars().count(), PREVIEW_CHARS + 1);
+
+        let now = 3 * DAY_SECS + 1000;
+        item.created_at = now - 10;
+        assert_eq!(display_time(&item, now), "방금 전");
+        item.created_at = now - 125;
+        assert_eq!(display_time(&item, now), "2분 전");
+        item.created_at = now - 7300;
+        assert_eq!(display_time(&item, now), "2시간 전");
+        item.created_at = now - DAY_SECS - 10;
+        assert_eq!(display_time(&item, now), "어제");
+        item.created_at = now - 3 * DAY_SECS;
+        assert_eq!(display_time(&item, now), "12-19 10:00");
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_with_dpapi() {
+        let dir = std::env::temp_dir().join(format!("dalbear-clipboard-{}", std::process::id()));
+        let path = dir.join("clipboard.bin");
+        let mut history = ClipboardHistory::default();
+        history.push_text("비밀 메모", "2026-12-19 10:00", 100);
+        history.push_text("https://example.com", "2026-12-19 10:01", 101);
+        history.push_files(&[r"C:\temp\a.txt".to_string()], "2026-12-19 10:02", 102);
+        let id = history.items[1].id;
+        history.toggle_pin(id);
+        save_to(&path, &history).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(FILE_MAGIC));
+        assert!(
+            !bytes
+                .windows("비밀 메모".len())
+                .any(|w| w == "비밀 메모".as_bytes())
+        );
+        assert_eq!(load_from(&path).unwrap(), history);
+
+        assert!(load_from(&dir.join("missing.bin")).is_err());
+        std::fs::write(&path, b"not a clipboard file").unwrap();
+        assert!(load_from(&path).is_err());
+        std::fs::write(&path, [FILE_MAGIC, b"broken cipher"].concat()).unwrap();
+        assert!(load_from(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_rejects_oversized_plaintext() {
+        let dir =
+            std::env::temp_dir().join(format!("dalbear-clipboard-big-{}", std::process::id()));
+        let path = dir.join("clipboard.bin");
+        let mut history = ClipboardHistory::default();
+        for i in 0..90 {
+            history.push_text(&format!("{i}-{}", "x".repeat(MAX_ITEM_CHARS)), "t", i);
+        }
+        assert!(serde_json::to_vec(&history).unwrap().len() > MAX_PLAINTEXT_BYTES);
+        assert!(save_to(&path, &history).is_err());
+        for item in history.items.iter_mut() {
+            item.pinned = true;
+        }
+        assert!(save_to(&path, &history).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_time_handles_short_time_strings() {
+        let mut item = sample_text("x", 1);
+        item.time = "t".to_string();
+        let now = 10 * DAY_SECS;
+        assert_eq!(display_time(&item, now), "t");
+        item.created_at = now - 5;
+        assert_eq!(display_time(&item, now), "방금 전");
+    }
+}

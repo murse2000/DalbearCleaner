@@ -15,6 +15,8 @@ use window::confirm;
 pub use window::run;
 
 use crate::cleaner::{self, CleanKind};
+use crate::clipboard::{self, ClipboardPayload, ReadOutcome};
+use crate::clipboard_history::{self, ClipboardHistory};
 use crate::config::{self, Config, TrayClickAction};
 use crate::history::{self, CleanHistory};
 use crate::log;
@@ -23,7 +25,7 @@ use crate::scheduler::{self, CleanAction, SchedulerState};
 use crate::tray::{self, Tray};
 use crate::ui::{self, Page, Ui};
 use crate::updater::{self, AvailableUpdate, UpdateState};
-use crate::util::{format_freed_phrase, local_datetime, local_time_hms, wide};
+use crate::util::{format_freed_phrase, local_datetime, local_time_hms, unix_now, wide};
 use semver::Version;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -34,6 +36,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     FillRect, HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_BUTTON};
@@ -46,10 +51,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONQUESTION, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND,
-    WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL, WM_QUERYENDSESSION, WM_SIZE, WM_TIMER, WNDCLASS_STYLES,
-    WNDCLASSEXW,
+    WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL, WM_QUERYENDSESSION, WM_SIZE, WM_TIMER,
+    WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -62,6 +67,7 @@ pub const WM_APP_UPDATE: u32 = WM_APP + 5;
 pub const WM_APP_UPDATE_EXIT: u32 = WM_APP + 6;
 pub const WM_APP_AUTOSTART_DONE: u32 = WM_APP + 7;
 pub const WM_APP_HISTORY_CLEARED: u32 = WM_APP + 8;
+pub const WM_APP_CLIPBOARD_SYNC: u32 = WM_APP + 9;
 
 const TIMER_INSTALLED_NOTIFY: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
@@ -137,6 +143,8 @@ pub struct App {
     taskbar_created_msg: u32,
     keep_awake_deadline: Option<Instant>,
     keep_awake_auto_retry_at: Option<Instant>,
+    clipboard_window: ui::ClipboardWindow,
+    clipboard_save_error_at: Option<Instant>,
 }
 
 impl App {
@@ -145,9 +153,14 @@ impl App {
         args: AppArgs,
         startup_warning: Option<String>,
         history: CleanHistory,
+        clipboard: ClipboardHistory,
     ) -> Self {
         let shared = Arc::new(Shared::new(config));
         *shared.history.lock().unwrap_or_else(|e| e.into_inner()) = history;
+        *shared
+            .clipboard_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = clipboard;
         Self {
             shared,
             hwnd: HWND::default(),
@@ -166,6 +179,8 @@ impl App {
             taskbar_created_msg: 0,
             keep_awake_deadline: None,
             keep_awake_auto_retry_at: None,
+            clipboard_window: ui::ClipboardWindow::default(),
+            clipboard_save_error_at: None,
         }
     }
 
@@ -194,6 +209,7 @@ impl App {
         }
 
         self.ui = ui::create(self.hwnd);
+        self.clipboard_window.init(self.shared.clone(), self.hwnd);
         let cfg = self
             .shared
             .config
@@ -211,6 +227,10 @@ impl App {
         self.ui.update_cleaning(false);
         self.ui.apply_enabled(&cfg, false);
         self.sync_keep_awake(&cfg, true);
+        self.update_clipboard_status();
+        if let Err(err) = unsafe { AddClipboardFormatListener(self.hwnd) } {
+            log::error(&format!("클립보드 감시 등록 실패: {err}"));
+        }
         let initial = self.shared.current_metrics();
         self.ui.update_metrics(&initial);
         self.ui.set_last_report("아직 정리 기록이 없습니다");
@@ -235,6 +255,21 @@ impl App {
                 }
             }
             self.balloon("전역 단축키 등록 실패", &err, NIIF_ERROR);
+        }
+
+        if cfg.clipboard.open_hotkey_enabled
+            && let Err(err) = crate::hotkey::register_clipboard(self.hwnd)
+        {
+            log::error(&format!("클립보드 단축키 등록 실패: {err}"));
+            ui::set_check(self.ui.chk_clipboard_hotkey, false);
+            {
+                let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clipboard.open_hotkey_enabled = false;
+                if let Err(save_err) = config::save(&guard) {
+                    log::warn(&format!("설정 저장 실패: {save_err}"));
+                }
+            }
+            self.balloon("클립보드 단축키 등록 실패", &err, NIIF_ERROR);
         }
 
         if self.updated_from.is_some() {
@@ -542,14 +577,15 @@ impl App {
     }
 
     fn restore_defaults(&mut self) {
-        let text = "자동 정리, 정리 항목, 일반 설정, 야간 색온도, 절전 방지를 기본값으로 되돌리시겠습니까?\nWindows 시작 시 실행 설정은 유지됩니다.";
+        let text = "자동 정리, 정리 항목, 일반 설정, 야간 색온도, 절전 방지, 클립보드 히스토리를 기본값으로 되돌리시겠습니까?\nWindows 시작 시 실행 설정은 유지됩니다.";
         if !confirm(self.hwnd, text, "기본값으로") {
             return;
         }
-        let (previous_hotkey, candidate) = {
+        let (previous_hotkey, previous_clipboard_hotkey, candidate) = {
             let guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.general.hotkey_enabled,
+                guard.clipboard.open_hotkey_enabled,
                 restored_defaults(guard.general.run_at_startup),
             )
         };
@@ -564,13 +600,21 @@ impl App {
         {
             log::error(&format!("전역 단축키 해제 실패: {err}"));
         }
+        if previous_clipboard_hotkey
+            && !candidate.clipboard.open_hotkey_enabled
+            && let Err(err) = crate::hotkey::unregister_clipboard(self.hwnd)
+        {
+            log::error(&format!("클립보드 단축키 해제 실패: {err}"));
+        }
         if !candidate.night_color.enabled {
             self.shared.restore_night_color();
         }
+        self.shared.set_clipboard_paused(false);
         self.ui.apply_config(&candidate);
         self.ui.apply_enabled(&candidate, self.cleaning);
         self.ui.set_tray_hint(candidate.general.tray_click_action);
         self.sync_keep_awake(&candidate, true);
+        self.update_clipboard_status();
     }
 
     fn notify_config_save_failure(&mut self, err: &str) {
@@ -684,6 +728,177 @@ impl App {
                 self.keep_awake_auto_retry_at = Some(now + Duration::from_secs(60));
             }
         }
+    }
+
+    fn update_clipboard_status(&self) {
+        let cfg = self.config_snapshot();
+        let count = self
+            .shared
+            .clipboard_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len();
+        let paused = self.shared.is_clipboard_paused();
+        ui::set_check(self.ui.chk_clipboard_pause, paused);
+        self.ui
+            .set_clipboard_status(cfg.clipboard.enabled, paused, count);
+    }
+
+    fn set_clipboard_paused(&mut self, paused: bool) {
+        self.shared.set_clipboard_paused(paused);
+        self.update_clipboard_status();
+        log::info(if paused {
+            "클립보드 기록 일시 정지"
+        } else {
+            "클립보드 기록 재개"
+        });
+    }
+
+    pub fn toggle_clipboard_pause(&mut self) {
+        let next = !self.shared.is_clipboard_paused();
+        self.set_clipboard_paused(next);
+    }
+
+    pub fn open_clipboard_window(&mut self) {
+        self.clipboard_window.open();
+    }
+
+    pub fn open_clipboard_window_with_target(&mut self, target: HWND) {
+        self.clipboard_window.open_with_target(target);
+    }
+
+    fn set_clipboard_hotkey_enabled(&mut self, want: bool) {
+        if want {
+            if let Err(err) = crate::hotkey::register_clipboard(self.hwnd) {
+                log::error(&format!("클립보드 단축키 등록 실패: {err}"));
+                ui::set_check(self.ui.chk_clipboard_hotkey, false);
+                self.balloon("클립보드 단축키 등록 실패", &err, NIIF_ERROR);
+                return;
+            }
+            if !self.update_config(|c| c.clipboard.open_hotkey_enabled = true)
+                && let Err(err) = crate::hotkey::unregister_clipboard(self.hwnd)
+            {
+                log::error(&format!("클립보드 단축키 해제 실패: {err}"));
+            }
+        } else {
+            if let Err(err) = crate::hotkey::unregister_clipboard(self.hwnd) {
+                log::error(&format!("클립보드 단축키 해제 실패: {err}"));
+            }
+            if !self.update_config(|c| c.clipboard.open_hotkey_enabled = false)
+                && let Err(err) = crate::hotkey::register_clipboard(self.hwnd)
+            {
+                log::error(&format!("클립보드 단축키 재등록 실패: {err}"));
+                ui::set_check(self.ui.chk_clipboard_hotkey, false);
+                {
+                    let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clipboard.open_hotkey_enabled = false;
+                    if let Err(save_err) = config::save(&guard) {
+                        log::warn(&format!("설정 저장 실패: {save_err}"));
+                    }
+                }
+                self.balloon("클립보드 단축키 재등록 실패", &err, NIIF_ERROR);
+            }
+        }
+    }
+
+    fn persist_clipboard(&mut self, snapshot: &ClipboardHistory) -> bool {
+        match clipboard_history::save(snapshot) {
+            Ok(()) => {
+                self.clipboard_save_error_at = None;
+                true
+            }
+            Err(err) => {
+                log::error(&format!("클립보드 기록 저장 실패: {err}"));
+                let now = Instant::now();
+                if self
+                    .clipboard_save_error_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+                {
+                    self.clipboard_save_error_at = Some(now);
+                    self.balloon(
+                        "클립보드 기록 저장 실패",
+                        &format!("클립보드 기록을 저장하지 못했습니다.\n{err}"),
+                        NIIF_ERROR,
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    fn prune_clipboard(&mut self) {
+        let cfg = self.config_snapshot();
+        let now = unix_now();
+        let snapshot = {
+            let mut guard = self
+                .shared
+                .clipboard_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.prune(now, cfg.clipboard.retention_days, cfg.clipboard.max_items);
+            guard.enforce_budget();
+            guard.clone()
+        };
+        self.persist_clipboard(&snapshot);
+        self.clipboard_window.refresh_if_visible();
+        self.update_clipboard_status();
+    }
+
+    fn on_clipboard_update(&mut self) {
+        let cfg = self.config_snapshot();
+        if !cfg.clipboard.enabled || self.shared.is_clipboard_paused() {
+            return;
+        }
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        let ignored = self.shared.clipboard_ignore_seq.load(Ordering::SeqCst);
+        if ignored != 0 {
+            if ignored == seq {
+                return;
+            }
+            self.shared.clipboard_ignore_seq.store(0, Ordering::SeqCst);
+        }
+        let payload = match clipboard::read(self.hwnd) {
+            ReadOutcome::Payload(ClipboardPayload::Text(text)) => {
+                if clipboard_history::is_sensitive_text(&text) {
+                    log::info("민감한 숫자 패턴이 포함된 클립보드 내용은 기록하지 않음");
+                    return;
+                }
+                ClipboardPayload::Text(text)
+            }
+            ReadOutcome::Payload(ClipboardPayload::Files(files)) => ClipboardPayload::Files(files),
+            ReadOutcome::Empty => return,
+            ReadOutcome::Excluded => {
+                log::info("제외된 클립보드 내용은 기록하지 않음");
+                return;
+            }
+        };
+        let time = local_datetime();
+        let now = unix_now();
+        let snapshot = {
+            let mut guard = self
+                .shared
+                .clipboard_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let added = match payload {
+                ClipboardPayload::Text(text) => guard.push_text(&text, &time, now),
+                ClipboardPayload::Files(files) => guard.push_files(&files, &time, now),
+            };
+            if !added {
+                return;
+            }
+            guard.prune(now, cfg.clipboard.retention_days, cfg.clipboard.max_items);
+            guard.enforce_budget();
+            guard.clone()
+        };
+        self.persist_clipboard(&snapshot);
+        self.update_clipboard_status();
+        self.clipboard_window.refresh_if_visible();
+    }
+
+    fn on_clipboard_sync(&mut self) {
+        self.update_clipboard_status();
     }
 
     fn commit_night_latitude(&mut self) {
@@ -1066,6 +1281,55 @@ impl App {
                     self.sync_keep_awake_from_config(true);
                 }
             }
+            ui::ID_CHK_CLIPBOARD => {
+                if code == BN_CLICKED {
+                    let want = ui::is_checked(self.ui.chk_clipboard);
+                    if self.update_config(|c| c.clipboard.enabled = want) {
+                        if !want {
+                            self.shared.set_clipboard_paused(false);
+                        }
+                        log::info(if want {
+                            "클립보드 히스토리 사용"
+                        } else {
+                            "클립보드 히스토리 중지"
+                        });
+                    }
+                    self.update_clipboard_status();
+                }
+            }
+            ui::ID_CHK_CLIPBOARD_PAUSE => {
+                if code == BN_CLICKED {
+                    let want = ui::is_checked(self.ui.chk_clipboard_pause);
+                    self.set_clipboard_paused(want);
+                }
+            }
+            ui::ID_CHK_CLIPBOARD_HOTKEY => {
+                if code == BN_CLICKED {
+                    let want = ui::is_checked(self.ui.chk_clipboard_hotkey);
+                    self.set_clipboard_hotkey_enabled(want);
+                }
+            }
+            ui::ID_BTN_CLIPBOARD_OPEN => {
+                if code == BN_CLICKED {
+                    self.open_clipboard_window();
+                }
+            }
+            ui::ID_CMB_CLIPBOARD_RETENTION => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_clipboard_retention()
+                    && self.update_config(|c| c.clipboard.retention_days = v)
+                {
+                    self.prune_clipboard();
+                }
+            }
+            ui::ID_CMB_CLIPBOARD_MAX => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_clipboard_max_items()
+                    && self.update_config(|c| c.clipboard.max_items = v)
+                {
+                    self.prune_clipboard();
+                }
+            }
             ui::ID_BTN_UPDATE => {
                 if code == BN_CLICKED {
                     let available = matches!(&self.update_state, UpdateState::Available(_));
@@ -1310,6 +1574,7 @@ mod tests {
         assert!(!cfg.general.hotkey_enabled);
         assert_eq!(cfg.night_color, crate::config::NightColorConfig::default());
         assert_eq!(cfg.keep_awake, crate::config::KeepAwakeConfig::default());
+        assert_eq!(cfg.clipboard, crate::config::ClipboardConfig::default());
         assert_eq!(cfg.auto_clean, crate::config::AutoCleanConfig::default());
         assert_eq!(cfg.targets, crate::config::TargetConfig::default());
 

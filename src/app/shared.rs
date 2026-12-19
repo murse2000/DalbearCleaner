@@ -2,6 +2,7 @@
 
 use super::WM_APP_AUTOSTART_DONE;
 use crate::cleaner::{CleanKind, CleanReport};
+use crate::clipboard_history::ClipboardHistory;
 use crate::config::Config;
 use crate::history::{CleanHistory, CleanRecord};
 use crate::memory::Metrics;
@@ -9,7 +10,7 @@ use crate::trend::Trend;
 use crate::updater::UpdateState;
 use crate::util::wide;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -37,6 +38,7 @@ pub struct Shared {
     pub last_report: Mutex<Option<CleanReport>>,
     pub update_state: Mutex<UpdateState>,
     pub history: Mutex<CleanHistory>,
+    pub clipboard_history: Mutex<ClipboardHistory>,
     pub trend: Mutex<Trend>,
     pub night_color: Mutex<crate::night_color::GammaController>,
     pub cleaning: AtomicBool,
@@ -46,6 +48,9 @@ pub struct Shared {
     pub update_busy: AtomicBool,
     pub autostart_busy: AtomicBool,
     pub auto_clean_paused: AtomicBool,
+    pub clipboard_paused: AtomicBool,
+    /// Clipboard sequence number written by this app; matching updates are ignored.
+    pub clipboard_ignore_seq: AtomicU32,
     history_clear_requested: AtomicBool,
     history_clear_busy: AtomicBool,
     pub(super) history_clear_result: Mutex<Option<Result<CleanHistory, String>>>,
@@ -62,6 +67,7 @@ impl Shared {
             last_report: Mutex::new(None),
             update_state: Mutex::new(UpdateState::Idle),
             history: Mutex::new(CleanHistory::default()),
+            clipboard_history: Mutex::new(ClipboardHistory::default()),
             trend: Mutex::new(Trend::default()),
             night_color: Mutex::new(crate::night_color::GammaController::default()),
             cleaning: AtomicBool::new(false),
@@ -71,6 +77,8 @@ impl Shared {
             update_busy: AtomicBool::new(false),
             autostart_busy: AtomicBool::new(false),
             auto_clean_paused: AtomicBool::new(false),
+            clipboard_paused: AtomicBool::new(false),
+            clipboard_ignore_seq: AtomicU32::new(0),
             history_clear_requested: AtomicBool::new(false),
             history_clear_busy: AtomicBool::new(false),
             history_clear_result: Mutex::new(None),
@@ -190,6 +198,14 @@ impl Shared {
 
     pub fn is_auto_paused(&self) -> bool {
         self.auto_clean_paused.load(Ordering::SeqCst)
+    }
+
+    pub fn is_clipboard_paused(&self) -> bool {
+        self.clipboard_paused.load(Ordering::SeqCst)
+    }
+
+    pub fn set_clipboard_paused(&self, paused: bool) {
+        self.clipboard_paused.store(paused, Ordering::SeqCst);
     }
 
     /// Queue a history clear for the engine thread (single history writer).
@@ -388,6 +404,25 @@ mod tests {
         .expect("cleared");
         assert!(snapshot.records.is_empty());
         assert!(shared.history.lock().unwrap().records.is_empty());
+    }
+
+    #[test]
+    fn clipboard_pause_state_and_history_are_shared() {
+        let shared = Shared::new(Config::default());
+        assert!(!shared.is_clipboard_paused());
+        assert_eq!(shared.clipboard_ignore_seq.load(Ordering::SeqCst), 0);
+        shared.set_clipboard_paused(true);
+        assert!(shared.is_clipboard_paused());
+        shared.set_clipboard_paused(false);
+        assert!(!shared.is_clipboard_paused());
+        shared
+            .clipboard_history
+            .lock()
+            .unwrap()
+            .push_text("hello", "2026-12-19 10:00", 1);
+        assert_eq!(shared.clipboard_history.lock().unwrap().items.len(), 1);
+        shared.clipboard_ignore_seq.store(42, Ordering::SeqCst);
+        assert_eq!(shared.clipboard_ignore_seq.load(Ordering::SeqCst), 42);
     }
 
     #[test]

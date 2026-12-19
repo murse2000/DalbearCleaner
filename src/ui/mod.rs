@@ -1,9 +1,12 @@
 //! Win32 UI: controls, layout, pages and GDI drawing.
 
+mod clipboard_window;
 mod controls;
 mod format;
 mod meter;
 mod trend;
+
+pub use clipboard_window::ClipboardWindow;
 
 pub use controls::{
     combo_selected_value, enable_window, focus_next_control, is_checked, set_check,
@@ -18,14 +21,15 @@ use meter::meter_wndproc;
 
 use crate::app::App;
 use crate::config::{
-    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, KEEP_AWAKE_DURATION_OPTIONS,
-    LATE_NIGHT_KELVIN_OPTIONS, NIGHT_HOUR_OPTIONS, NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS,
-    NightScheduleMode, PERCENT_OPTIONS, TrayClickAction,
+    CACHE_MIN_OPTIONS, CLIPBOARD_MAX_ITEMS_OPTIONS, CLIPBOARD_RETENTION_OPTIONS, Config,
+    FREE_MAX_OPTIONS, INTERVAL_OPTIONS, KEEP_AWAKE_DURATION_OPTIONS, LATE_NIGHT_KELVIN_OPTIONS,
+    NIGHT_HOUR_OPTIONS, NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS, NightScheduleMode,
+    PERCENT_OPTIONS, TrayClickAction,
 };
 use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
 use crate::updater::{UpdateState, current_version};
-use crate::util::{format_percent, wide};
+use crate::util::{format_int, format_percent, wide};
 use std::ffi::c_void;
 use std::mem::size_of;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -134,6 +138,13 @@ pub const ID_CHK_KEEP_AWAKE: usize = 600;
 pub const ID_CHK_KEEP_DISPLAY: usize = 601;
 pub const ID_CMB_KEEP_DURATION: usize = 602;
 pub const ID_CHK_KEEP_BATTERY: usize = 603;
+
+pub const ID_CHK_CLIPBOARD: usize = 700;
+pub const ID_CHK_CLIPBOARD_PAUSE: usize = 701;
+pub const ID_BTN_CLIPBOARD_OPEN: usize = 702;
+pub const ID_CMB_CLIPBOARD_RETENTION: usize = 703;
+pub const ID_CMB_CLIPBOARD_MAX: usize = 704;
+pub const ID_CHK_CLIPBOARD_HOTKEY: usize = 705;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -250,6 +261,18 @@ pub struct Ui {
     lbl_keep_note: HWND,
     lbl_keep_status: HWND,
 
+    grp_clipboard: HWND,
+    pub chk_clipboard: HWND,
+    pub btn_clipboard_open: HWND,
+    pub chk_clipboard_pause: HWND,
+    pub chk_clipboard_hotkey: HWND,
+    lbl_clipboard_retention: HWND,
+    cmb_clipboard_retention: HWND,
+    lbl_clipboard_max: HWND,
+    cmb_clipboard_max: HWND,
+    lbl_clipboard_note: HWND,
+    lbl_clipboard_status: HWND,
+
     grp_auto: HWND,
     grp_targets: HWND,
     grp_general: HWND,
@@ -329,6 +352,15 @@ pub fn register_classes(hinst: HINSTANCE) {
             ..Default::default()
         };
         let _ = RegisterClassExW(&trend_wc);
+        let clipboard_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(clipboard_window::clipboard_wndproc),
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: w!("DalbearClipboard"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&clipboard_wc);
     }
 }
 
@@ -435,6 +467,20 @@ pub fn create(parent: HWND) -> Ui {
             120 => "2시간".to_string(),
             v => format!("{v}분"),
         })
+        .collect();
+    let clipboard_retention_items: Vec<String> = CLIPBOARD_RETENTION_OPTIONS
+        .iter()
+        .map(|d| {
+            if *d == 0 {
+                "무기한".to_string()
+            } else {
+                format!("{d}일")
+            }
+        })
+        .collect();
+    let clipboard_max_items: Vec<String> = CLIPBOARD_MAX_ITEMS_OPTIONS
+        .iter()
+        .map(|n| format!("{}개", format_int(*n as u64)))
         .collect();
 
     let meter = unsafe {
@@ -594,6 +640,33 @@ pub fn create(parent: HWND) -> Ui {
         ),
         lbl_keep_status: make_label(parent, "현재: 꺼짐", SS_LEFT, hinst),
 
+        grp_clipboard: make_group(parent, "클립보드 히스토리", hinst),
+        chk_clipboard: make_checkbox(parent, "클립보드 히스토리 사용", ID_CHK_CLIPBOARD, hinst),
+        btn_clipboard_open: make_button(parent, "기록 열기", ID_BTN_CLIPBOARD_OPEN, hinst, false),
+        chk_clipboard_pause: make_checkbox(parent, "기록 일시 정지", ID_CHK_CLIPBOARD_PAUSE, hinst),
+        chk_clipboard_hotkey: make_checkbox(
+            parent,
+            "단축키로 열기",
+            ID_CHK_CLIPBOARD_HOTKEY,
+            hinst,
+        ),
+        lbl_clipboard_retention: make_label(parent, "보관 기간", SS_LEFT, hinst),
+        cmb_clipboard_retention: make_combo(
+            parent,
+            ID_CMB_CLIPBOARD_RETENTION,
+            &clipboard_retention_items,
+            hinst,
+        ),
+        lbl_clipboard_max: make_label(parent, "최대 개수", SS_LEFT, hinst),
+        cmb_clipboard_max: make_combo(parent, ID_CMB_CLIPBOARD_MAX, &clipboard_max_items, hinst),
+        lbl_clipboard_note: make_label(
+            parent,
+            "텍스트·링크(URL)·파일 목록을 자동 기록합니다. 비밀번호 관리자·카드/주민번호는 저장하지 않으며 이미지는 제외됩니다.\n기록 창에서 Enter로 바로 붙여넣기, Ctrl+1~9로 빠른 붙여넣기. 전역 단축키는 Ctrl+Alt+V입니다.",
+            SS_LEFT,
+            hinst,
+        ),
+        lbl_clipboard_status: make_label(parent, "현재: 꺼짐 · 기록 0개", SS_LEFT, hinst),
+
         grp_auto: make_group(parent, "자동 정리", hinst),
         grp_targets: make_group(parent, "정리 항목", hinst),
         grp_general: make_group(parent, "일반", hinst),
@@ -730,6 +803,27 @@ impl Ui {
             set_font(self.lbl_keep_note, self.fonts.small);
             set_font(self.lbl_keep_status, self.fonts.body);
 
+            set_font(self.grp_clipboard, self.fonts.group);
+            for chk in [
+                self.chk_clipboard,
+                self.chk_clipboard_pause,
+                self.chk_clipboard_hotkey,
+            ] {
+                set_font(chk, self.fonts.body);
+            }
+            for cmb in [self.cmb_clipboard_retention, self.cmb_clipboard_max] {
+                set_font(cmb, self.fonts.body);
+            }
+            for label in [
+                self.lbl_clipboard_retention,
+                self.lbl_clipboard_max,
+                self.lbl_clipboard_status,
+            ] {
+                set_font(label, self.fonts.body);
+            }
+            set_font(self.btn_clipboard_open, self.fonts.body);
+            set_font(self.lbl_clipboard_note, self.fonts.small);
+
             for group in [self.grp_auto, self.grp_targets, self.grp_general] {
                 set_font(group, self.fonts.group);
             }
@@ -845,6 +939,20 @@ impl Ui {
             &KEEP_AWAKE_DURATION_OPTIONS,
             k.duration_minutes,
         );
+
+        let cp = &cfg.clipboard;
+        set_check(self.chk_clipboard, cp.enabled);
+        set_check(self.chk_clipboard_hotkey, cp.open_hotkey_enabled);
+        set_combo_by_value(
+            self.cmb_clipboard_retention,
+            &CLIPBOARD_RETENTION_OPTIONS,
+            cp.retention_days,
+        );
+        set_combo_by_value(
+            self.cmb_clipboard_max,
+            &CLIPBOARD_MAX_ITEMS_OPTIONS,
+            cp.max_items,
+        );
     }
 
     pub fn apply_enabled(&self, cfg: &Config, cleaning: bool) {
@@ -869,6 +977,10 @@ impl Ui {
         enable_window(self.chk_keep_display, awake);
         enable_window(self.cmb_keep_duration, awake);
         enable_window(self.chk_keep_battery, awake);
+        let clip = cfg.clipboard.enabled;
+        enable_window(self.chk_clipboard_pause, clip);
+        enable_window(self.cmb_clipboard_retention, clip);
+        enable_window(self.cmb_clipboard_max, clip);
         enable_window(self.btn_clean, !cleaning && cfg.targets.any_enabled());
     }
 
@@ -1094,6 +1206,25 @@ impl Ui {
         set_text(self.lbl_keep_status, &text);
     }
 
+    pub fn selected_clipboard_retention(&self) -> Option<u32> {
+        combo_selected_value(self.cmb_clipboard_retention, &CLIPBOARD_RETENTION_OPTIONS)
+    }
+
+    pub fn selected_clipboard_max_items(&self) -> Option<u32> {
+        combo_selected_value(self.cmb_clipboard_max, &CLIPBOARD_MAX_ITEMS_OPTIONS)
+    }
+
+    pub fn set_clipboard_status(&self, enabled: bool, paused: bool, count: usize) {
+        let text = if !enabled {
+            format!("현재: 꺼짐 · 기록 {}개", format_int(count as u64))
+        } else if paused {
+            format!("현재: 일시 정지됨 · 기록 {}개", format_int(count as u64))
+        } else {
+            format!("현재: 기록 중 · {}개", format_int(count as u64))
+        };
+        set_text(self.lbl_clipboard_status, &text);
+    }
+
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         let show_home = page == Page::Home;
@@ -1159,6 +1290,17 @@ impl Ui {
             self.chk_keep_battery,
             self.lbl_keep_note,
             self.lbl_keep_status,
+            self.grp_clipboard,
+            self.chk_clipboard,
+            self.btn_clipboard_open,
+            self.chk_clipboard_pause,
+            self.chk_clipboard_hotkey,
+            self.lbl_clipboard_retention,
+            self.cmb_clipboard_retention,
+            self.lbl_clipboard_max,
+            self.cmb_clipboard_max,
+            self.lbl_clipboard_note,
+            self.lbl_clipboard_status,
         ];
         let settings = [
             self.grp_auto,
@@ -1300,14 +1442,26 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
 
     // Tools page.
     place_rect(ui.tools_heading, 16, 34, 368, 20, dpi);
-    place_rect(ui.grp_keep_awake, 12, 58, 376, 208, dpi);
-    place_rect(ui.chk_keep_awake, 24, 78, 352, 18, dpi);
-    place_rect(ui.chk_keep_display, 24, 102, 352, 18, dpi);
-    place_rect(ui.lbl_keep_duration, 24, 130, 64, 16, dpi);
-    move_control(ui.cmb_keep_duration, 94, 127, 110, combo_h, dpi);
-    place_rect(ui.chk_keep_battery, 24, 152, 352, 18, dpi);
-    place_rect(ui.lbl_keep_note, 24, 178, 352, 48, dpi);
-    place_rect(ui.lbl_keep_status, 24, 234, 352, 18, dpi);
+    place_rect(ui.grp_keep_awake, 12, 58, 376, 186, dpi);
+    place_rect(ui.chk_keep_awake, 24, 76, 352, 18, dpi);
+    place_rect(ui.chk_keep_display, 24, 98, 352, 18, dpi);
+    place_rect(ui.lbl_keep_duration, 24, 124, 64, 16, dpi);
+    move_control(ui.cmb_keep_duration, 94, 121, 110, combo_h, dpi);
+    place_rect(ui.chk_keep_battery, 24, 146, 352, 18, dpi);
+    place_rect(ui.lbl_keep_note, 24, 170, 352, 44, dpi);
+    place_rect(ui.lbl_keep_status, 24, 218, 352, 18, dpi);
+
+    place_rect(ui.grp_clipboard, 12, 252, 376, 190, dpi);
+    place_rect(ui.chk_clipboard, 24, 270, 352, 18, dpi);
+    place_rect(ui.btn_clipboard_open, 24, 294, 110, 26, dpi);
+    place_rect(ui.chk_clipboard_pause, 144, 298, 92, 18, dpi);
+    place_rect(ui.chk_clipboard_hotkey, 242, 298, 142, 18, dpi);
+    place_rect(ui.lbl_clipboard_retention, 24, 332, 64, 16, dpi);
+    move_control(ui.cmb_clipboard_retention, 94, 329, 96, combo_h, dpi);
+    place_rect(ui.lbl_clipboard_max, 206, 332, 64, 16, dpi);
+    move_control(ui.cmb_clipboard_max, 276, 329, 102, combo_h, dpi);
+    place_rect(ui.lbl_clipboard_note, 24, 356, 352, 56, dpi);
+    place_rect(ui.lbl_clipboard_status, 24, 416, 352, 18, dpi);
 
     // Settings page: three group boxes.
     place_rect(ui.grp_auto, 12, 32, 376, 134, dpi);

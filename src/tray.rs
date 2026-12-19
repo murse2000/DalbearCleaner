@@ -12,9 +12,10 @@ use windows::Win32::UI::Shell::{
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, IsWindow,
-    LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
-    SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    HICON, IDI_APPLICATION, IsWindow, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, PostMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_CONTEXTMENU, WM_NULL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -58,6 +59,8 @@ pub enum TrayCommand {
     OpenDataFolder = 8,
     PurgeCache = 9,
     KeepAwake = 10,
+    ClipboardOpen = 11,
+    ClipboardPause = 12,
 }
 
 impl TrayCommand {
@@ -73,6 +76,8 @@ impl TrayCommand {
             8 => Some(Self::OpenDataFolder),
             9 => Some(Self::PurgeCache),
             10 => Some(Self::KeepAwake),
+            11 => Some(Self::ClipboardOpen),
+            12 => Some(Self::ClipboardPause),
             _ => None,
         }
     }
@@ -253,18 +258,68 @@ fn copy_utf16(dst: &mut [u16], src: &str) {
 pub fn handle_tray_event(app: &mut App, event: u32, x: i32, y: i32) {
     match event {
         NIN_SELECT | NIN_KEYSELECT => app.on_tray_left_click(),
-        WM_CONTEXTMENU => show_context_menu(app, x, y),
+        WM_CONTEXTMENU => {
+            let foreground = unsafe { GetForegroundWindow() };
+            let target = plausible_paste_target(app, foreground);
+            show_context_menu(app, x, y, target);
+        }
         NIN_BALLOONUSERCLICK => app.on_balloon_click(),
         _ => {}
     }
 }
 
-fn show_context_menu(app: &mut App, x: i32, y: i32) {
+/// Use the pre-menu foreground window as the paste target, except for our own
+/// windows and shell surfaces (taskbar, desktop).
+fn plausible_paste_target(app: &App, hwnd: HWND) -> HWND {
+    if hwnd.0.is_null() || hwnd == app.hwnd {
+        return HWND::default();
+    }
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) };
+    let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+    if name.starts_with("Shell_")
+        || matches!(
+            name.as_str(),
+            "NotifyIconOverflowWindow" | "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow"
+        )
+    {
+        HWND::default()
+    } else {
+        hwnd
+    }
+}
+
+fn show_context_menu(app: &mut App, x: i32, y: i32, previous_foreground: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open as usize, w!("열기"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayCommand::ClipboardOpen as usize,
+            w!("클립보드 기록"),
+        );
+        let (clipboard_enabled, clipboard_paused) = {
+            let cfg = app.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            (cfg.clipboard.enabled, app.shared.is_clipboard_paused())
+        };
+        let mut clipboard_pause_flags = if clipboard_paused {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        if !clipboard_enabled {
+            clipboard_pause_flags |= MF_GRAYED;
+        }
+        let _ = AppendMenuW(
+            menu,
+            clipboard_pause_flags,
+            TrayCommand::ClipboardPause as usize,
+            w!("클립보드 기록 일시 정지"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let targets_enabled = app
             .shared
             .config
@@ -405,6 +460,10 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             Some(TrayCommand::PurgeCache) => app.request_cache_purge(),
             Some(TrayCommand::ToggleAutoPause) => app.toggle_auto_pause(),
             Some(TrayCommand::KeepAwake) => app.toggle_keep_awake(),
+            Some(TrayCommand::ClipboardOpen) => {
+                app.open_clipboard_window_with_target(previous_foreground)
+            }
+            Some(TrayCommand::ClipboardPause) => app.toggle_clipboard_pause(),
             Some(TrayCommand::InstallUpdate) => app.confirm_install_update(),
             Some(TrayCommand::CheckUpdate) => app.request_update_check_manual(),
             Some(TrayCommand::OpenDataFolder) => app.open_data_folder(),
@@ -497,6 +556,14 @@ mod tests {
             Some(TrayCommand::KeepAwake)
         );
         assert_eq!(TrayCommand::from_id(9), Some(TrayCommand::PurgeCache));
+        assert_eq!(
+            TrayCommand::from_id(TrayCommand::ClipboardOpen as u32),
+            Some(TrayCommand::ClipboardOpen)
+        );
+        assert_eq!(
+            TrayCommand::from_id(TrayCommand::ClipboardPause as u32),
+            Some(TrayCommand::ClipboardPause)
+        );
     }
 
     #[test]

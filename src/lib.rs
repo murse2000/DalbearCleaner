@@ -1,6 +1,8 @@
 pub mod app;
 pub mod autostart;
 pub mod cleaner;
+pub mod clipboard;
+pub mod clipboard_history;
 pub mod config;
 pub mod history;
 pub mod hotkey;

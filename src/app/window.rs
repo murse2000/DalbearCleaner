@@ -63,11 +63,27 @@ unsafe extern "system" fn main_wndproc(
                 app.shared.wake();
                 app.shared.restore_night_color();
                 crate::keep_awake::release();
+                let _ = RemoveClipboardFormatListener(hwnd);
+                app.clipboard_window.destroy();
                 app.tray.remove();
                 if let Err(err) = crate::hotkey::unregister(hwnd) {
                     log::warn(&format!("전역 단축키 해제 실패: {err}"));
                 }
+                let clipboard_hotkey = app
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clipboard
+                    .open_hotkey_enabled;
+                if clipboard_hotkey && let Err(err) = crate::hotkey::unregister_clipboard(hwnd) {
+                    log::warn(&format!("클립보드 단축키 해제 실패: {err}"));
+                }
                 PostQuitMessage(0);
+                LRESULT(0)
+            }
+            WM_CLIPBOARDUPDATE => {
+                app.on_clipboard_update();
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -126,8 +142,13 @@ unsafe extern "system" fn main_wndproc(
                 LRESULT(0)
             }
             WM_HOTKEY => {
-                if wparam.0 as i32 == crate::hotkey::HOTKEY_ID {
+                let id = wparam.0 as i32;
+                if id == crate::hotkey::HOTKEY_ID {
                     app.request_clean();
+                } else if id == crate::hotkey::HOTKEY_CLIPBOARD_ID
+                    && !scheduler::is_fullscreen_foreground()
+                {
+                    app.open_clipboard_window();
                 }
                 LRESULT(0)
             }
@@ -170,12 +191,18 @@ unsafe extern "system" fn main_wndproc(
                 app.on_history_cleared();
                 LRESULT(0)
             }
+            WM_APP_CLIPBOARD_SYNC => {
+                app.on_clipboard_sync();
+                LRESULT(0)
+            }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
                     app.shared.shutdown.store(true, Ordering::SeqCst);
                     app.shared.restore_night_color();
                     crate::keep_awake::release();
+                    let _ = RemoveClipboardFormatListener(hwnd);
+                    app.clipboard_window.destroy();
                     app.tray.remove();
                     PostQuitMessage(0);
                 }
@@ -227,7 +254,13 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
         return 1;
     }
 
-    let app = Box::new(App::new(config, args, startup_warning, history::load()));
+    let app = Box::new(App::new(
+        config,
+        args,
+        startup_warning,
+        history::load(),
+        crate::clipboard_history::load(),
+    ));
     let app_ptr = Box::into_raw(app);
 
     let created = unsafe {
@@ -266,8 +299,18 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
         if ret.0 == -1 {
             break 1;
         }
-        // Tab/Shift+Tab and arrow-key navigation between child controls.
+        // Tab/Shift+Tab and arrow-key navigation between child controls, plus
+        // Enter/Esc/Ctrl+1..9 accelerators while the clipboard window is active.
+        if unsafe { (*app_ptr).clipboard_window.translate_accelerator(&msg) } {
+            continue;
+        }
         if unsafe { IsDialogMessageW(hwnd, &msg) }.as_bool() {
+            continue;
+        }
+        let clipboard_hwnd = unsafe { (*app_ptr).clipboard_window.hwnd() };
+        if !clipboard_hwnd.0.is_null()
+            && unsafe { IsDialogMessageW(clipboard_hwnd, &msg) }.as_bool()
+        {
             continue;
         }
         unsafe {
@@ -277,6 +320,7 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
     };
 
     unsafe {
+        (*app_ptr).clipboard_window.destroy();
         (*app_ptr).shared.restore_night_color();
         crate::keep_awake::release();
         drop(Box::from_raw(app_ptr));

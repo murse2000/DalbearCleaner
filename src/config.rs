@@ -15,6 +15,8 @@ pub const NIGHT_HOUR_OPTIONS: [u32; 24] = [
     1140, 1200, 1260, 1320, 1380,
 ];
 pub const KEEP_AWAKE_DURATION_OPTIONS: [u32; 4] = [0, 30, 60, 120];
+pub const CLIPBOARD_RETENTION_OPTIONS: [u32; 4] = [7, 30, 90, 0];
+pub const CLIPBOARD_MAX_ITEMS_OPTIONS: [u32; 5] = [200, 500, 1000, 3000, 10000];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -24,6 +26,7 @@ pub struct Config {
     pub general: GeneralConfig,
     pub night_color: NightColorConfig,
     pub keep_awake: KeepAwakeConfig,
+    pub clipboard: ClipboardConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -227,6 +230,26 @@ impl Default for KeepAwakeConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    pub enabled: bool,
+    pub retention_days: u32,
+    pub max_items: u32,
+    pub open_hotkey_enabled: bool,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_days: 90,
+            max_items: 1000,
+            open_hotkey_enabled: false,
+        }
+    }
+}
+
 impl Config {
     /// Clamp numeric fields to the values offered by the UI.
     pub fn normalize(&mut self) {
@@ -250,6 +273,13 @@ impl Config {
             &KEEP_AWAKE_DURATION_OPTIONS,
             0,
         );
+        self.clipboard.retention_days = snap(
+            self.clipboard.retention_days,
+            &CLIPBOARD_RETENTION_OPTIONS,
+            90,
+        );
+        self.clipboard.max_items =
+            snap(self.clipboard.max_items, &CLIPBOARD_MAX_ITEMS_OPTIONS, 1000);
     }
 }
 
@@ -529,6 +559,32 @@ mod tests {
         custom.keep_awake.disable_on_battery = false;
         custom.normalize();
         assert_eq!(custom.keep_awake.duration_minutes, 60);
+        let text = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), custom);
+    }
+
+    #[test]
+    fn clipboard_defaults_roundtrip_and_normalize() {
+        let c = Config::default();
+        assert!(!c.clipboard.enabled);
+        assert_eq!(c.clipboard.retention_days, 90);
+        assert_eq!(c.clipboard.max_items, 1000);
+        assert!(!c.clipboard.open_hotkey_enabled);
+        assert_eq!(CLIPBOARD_RETENTION_OPTIONS, [7, 30, 90, 0]);
+        assert_eq!(CLIPBOARD_MAX_ITEMS_OPTIONS, [200, 500, 1000, 3000, 10000]);
+
+        let partial: Config =
+            serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
+        assert_eq!(partial.clipboard, ClipboardConfig::default());
+
+        let mut custom = Config::default();
+        custom.clipboard.enabled = true;
+        custom.clipboard.retention_days = 31;
+        custom.clipboard.max_items = 2500;
+        custom.clipboard.open_hotkey_enabled = true;
+        custom.normalize();
+        assert_eq!(custom.clipboard.retention_days, 30);
+        assert_eq!(custom.clipboard.max_items, 3000);
         let text = serde_json::to_string(&custom).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), custom);
     }
