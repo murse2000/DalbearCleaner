@@ -154,12 +154,12 @@ CI(`.github/workflows/ci.yml`)는 `main` push와 pull request에서 `cargo fmt -
 
 ## 릴리스
 
-1. `Cargo.toml`의 `version`을 올립니다(예: `0.6.0`).
-2. 변경 사항을 커밋하고 `v0.6.0` 형식의 태그를 푸시합니다.
+1. `Cargo.toml`의 `version`을 올립니다(예: `0.7.0`).
+2. 변경 사항을 커밋하고 `v0.7.0` 형식의 태그를 푸시합니다.
 3. GitHub Actions(`.github/workflows/release.yml`)가 태그와 `Cargo.toml` 버전 일치를 검증(`tools/check-release-tag.ps1`)한 뒤 `windows-latest`에서 `cargo test --locked` → `cargo build --release --locked`를 실행하고, `DalbearCleaner.exe`와 `DalbearCleaner.exe.sha256`을 첨부한 GitHub Release를 `--generate-notes`로 생성합니다.
 4. 태그 푸시 전후로 `ci.yml`의 fmt/clippy/test 검증도 통과해야 합니다.
 
 ```powershell
-git tag v0.6.0
-git push origin v0.6.0
+git tag v0.7.0
+git push origin v0.7.0
 ```
