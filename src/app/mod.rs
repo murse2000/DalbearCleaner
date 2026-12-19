@@ -135,6 +135,8 @@ pub struct App {
     autostart_arg: bool,
     show_request_msg: u32,
     taskbar_created_msg: u32,
+    keep_awake_deadline: Option<Instant>,
+    keep_awake_auto_retry_at: Option<Instant>,
 }
 
 impl App {
@@ -162,6 +164,8 @@ impl App {
             autostart_arg: args.autostart,
             show_request_msg: 0,
             taskbar_created_msg: 0,
+            keep_awake_deadline: None,
+            keep_awake_auto_retry_at: None,
         }
     }
 
@@ -206,6 +210,7 @@ impl App {
         self.ui.set_page(Page::Home);
         self.ui.update_cleaning(false);
         self.ui.apply_enabled(&cfg, false);
+        self.sync_keep_awake(&cfg, true);
         let initial = self.shared.current_metrics();
         self.ui.update_metrics(&initial);
         self.ui.set_last_report("아직 정리 기록이 없습니다");
@@ -537,7 +542,7 @@ impl App {
     }
 
     fn restore_defaults(&mut self) {
-        let text = "자동 정리, 정리 항목, 일반 설정, 야간 색온도를 기본값으로 되돌리시겠습니까?\nWindows 시작 시 실행 설정은 유지됩니다.";
+        let text = "자동 정리, 정리 항목, 일반 설정, 야간 색온도, 절전 방지를 기본값으로 되돌리시겠습니까?\nWindows 시작 시 실행 설정은 유지됩니다.";
         if !confirm(self.hwnd, text, "기본값으로") {
             return;
         }
@@ -565,12 +570,120 @@ impl App {
         self.ui.apply_config(&candidate);
         self.ui.apply_enabled(&candidate, self.cleaning);
         self.ui.set_tray_hint(candidate.general.tray_click_action);
+        self.sync_keep_awake(&candidate, true);
     }
 
     fn notify_config_save_failure(&mut self, err: &str) {
         log::error(&format!("설정 저장 실패: {err}"));
         let text = format!("설정을 저장하지 못했습니다.\n{err}");
         self.balloon("설정 저장 실패", &text, NIIF_ERROR);
+    }
+
+    fn config_snapshot(&self) -> Config {
+        self.shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn keep_awake_remaining_seconds(&self) -> Option<u64> {
+        self.keep_awake_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_secs())
+    }
+
+    fn sync_keep_awake(&mut self, cfg: &Config, reset_deadline: bool) {
+        let state = &cfg.keep_awake;
+        if state.enabled {
+            if reset_deadline || (state.duration_minutes > 0 && self.keep_awake_deadline.is_none())
+            {
+                self.keep_awake_deadline =
+                    crate::keep_awake::duration_seconds(state.duration_minutes)
+                        .map(|secs| Instant::now() + Duration::from_secs(secs));
+            } else if state.duration_minutes == 0 {
+                self.keep_awake_deadline = None;
+            }
+        } else {
+            self.keep_awake_deadline = None;
+        }
+        self.keep_awake_auto_retry_at = None;
+        if let Err(err) = crate::keep_awake::apply(state.enabled, state.keep_display_on) {
+            log::error(&format!("절전 방지 설정 실패: {err}"));
+            self.balloon("절전 방지 설정 실패", &err, NIIF_ERROR);
+        }
+        self.ui
+            .set_keep_awake_status(state.enabled, self.keep_awake_remaining_seconds());
+    }
+
+    fn sync_keep_awake_from_config(&mut self, reset_deadline: bool) {
+        let cfg = self.config_snapshot();
+        self.sync_keep_awake(&cfg, reset_deadline);
+    }
+
+    fn set_keep_awake_enabled(&mut self, want: bool) {
+        if self.update_config(|c| c.keep_awake.enabled = want) {
+            ui::set_check(self.ui.chk_keep_awake, want);
+            self.sync_keep_awake_from_config(true);
+        }
+    }
+
+    pub fn toggle_keep_awake(&mut self) {
+        let current = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keep_awake
+            .enabled;
+        self.set_keep_awake_enabled(!current);
+    }
+
+    fn update_keep_awake_tick(&mut self) {
+        let cfg = self.config_snapshot();
+        if !cfg.keep_awake.enabled {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(deadline) = self.keep_awake_deadline {
+            if now >= deadline {
+                if self.keep_awake_auto_retry_at.is_none_or(|t| now >= t) {
+                    if self.update_config(|c| c.keep_awake.enabled = false) {
+                        ui::set_check(self.ui.chk_keep_awake, false);
+                        self.sync_keep_awake_from_config(true);
+                        self.balloon(
+                            "절전 방지 종료",
+                            "설정한 유지 시간이 끝나 절전 방지를 해제했습니다.",
+                            NIIF_INFO,
+                        );
+                    } else {
+                        self.keep_awake_auto_retry_at = Some(now + Duration::from_secs(60));
+                    }
+                }
+                return;
+            }
+            self.ui.set_keep_awake_status(
+                true,
+                Some(deadline.saturating_duration_since(now).as_secs()),
+            );
+        }
+        if crate::keep_awake::should_release_for_battery(
+            cfg.keep_awake.enabled,
+            cfg.keep_awake.disable_on_battery,
+            crate::keep_awake::on_battery(),
+        ) && self.keep_awake_auto_retry_at.is_none_or(|t| now >= t)
+        {
+            if self.update_config(|c| c.keep_awake.enabled = false) {
+                ui::set_check(self.ui.chk_keep_awake, false);
+                self.sync_keep_awake_from_config(true);
+                self.balloon(
+                    "절전 방지 해제",
+                    "배터리 사용 중으로 절전 방지를 자동 해제했습니다.",
+                    NIIF_INFO,
+                );
+            } else {
+                self.keep_awake_auto_retry_at = Some(now + Duration::from_secs(60));
+            }
+        }
     }
 
     fn commit_night_latitude(&mut self) {
@@ -701,6 +814,11 @@ impl App {
             ui::ID_NAV_NIGHT => {
                 if code == BN_CLICKED {
                     self.ui.set_page(Page::Night);
+                }
+            }
+            ui::ID_NAV_TOOLS => {
+                if code == BN_CLICKED {
+                    self.ui.set_page(Page::Tools);
                 }
             }
             ui::ID_BTN_HISTORY_CLEAR => {
@@ -918,6 +1036,36 @@ impl App {
                     self.commit_night_longitude();
                 }
             }
+            ui::ID_CHK_KEEP_AWAKE => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_keep_awake);
+                    self.set_keep_awake_enabled(v);
+                }
+            }
+            ui::ID_CHK_KEEP_DISPLAY => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_keep_display);
+                    if self.update_config(|c| c.keep_awake.keep_display_on = v) {
+                        self.sync_keep_awake_from_config(false);
+                    }
+                }
+            }
+            ui::ID_CHK_KEEP_BATTERY => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_keep_battery);
+                    if self.update_config(|c| c.keep_awake.disable_on_battery = v) {
+                        self.sync_keep_awake_from_config(false);
+                    }
+                }
+            }
+            ui::ID_CMB_KEEP_DURATION => {
+                if code == CBN_SELCHANGE
+                    && let Some(v) = self.ui.selected_keep_awake_duration()
+                    && self.update_config(|c| c.keep_awake.duration_minutes = v)
+                {
+                    self.sync_keep_awake_from_config(true);
+                }
+            }
             ui::ID_BTN_UPDATE => {
                 if code == BN_CLICKED {
                     let available = matches!(&self.update_state, UpdateState::Available(_));
@@ -945,6 +1093,7 @@ impl App {
                 self.shared.is_auto_paused(),
             ));
         }
+        self.update_keep_awake_tick();
     }
 
     fn on_clean_start(&mut self, _manual: bool) {
@@ -1160,6 +1309,7 @@ mod tests {
         assert!(cfg.general.auto_check_updates);
         assert!(!cfg.general.hotkey_enabled);
         assert_eq!(cfg.night_color, crate::config::NightColorConfig::default());
+        assert_eq!(cfg.keep_awake, crate::config::KeepAwakeConfig::default());
         assert_eq!(cfg.auto_clean, crate::config::AutoCleanConfig::default());
         assert_eq!(cfg.targets, crate::config::TargetConfig::default());
 

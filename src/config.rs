@@ -14,6 +14,7 @@ pub const NIGHT_HOUR_OPTIONS: [u32; 24] = [
     0, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660, 720, 780, 840, 900, 960, 1020, 1080,
     1140, 1200, 1260, 1320, 1380,
 ];
+pub const KEEP_AWAKE_DURATION_OPTIONS: [u32; 4] = [0, 30, 60, 120];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,6 +23,7 @@ pub struct Config {
     pub targets: TargetConfig,
     pub general: GeneralConfig,
     pub night_color: NightColorConfig,
+    pub keep_awake: KeepAwakeConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -205,6 +207,26 @@ impl Default for NightColorConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeepAwakeConfig {
+    pub enabled: bool,
+    pub keep_display_on: bool,
+    pub duration_minutes: u32,
+    pub disable_on_battery: bool,
+}
+
+impl Default for KeepAwakeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            keep_display_on: false,
+            duration_minutes: 0,
+            disable_on_battery: true,
+        }
+    }
+}
+
 impl Config {
     /// Clamp numeric fields to the values offered by the UI.
     pub fn normalize(&mut self) {
@@ -223,6 +245,11 @@ impl Config {
         n.transition_minutes = snap(n.transition_minutes, &NIGHT_TRANSITION_OPTIONS, 60);
         n.latitude = sanitize_coordinate(n.latitude, -90.0, 90.0, 37.5665);
         n.longitude = sanitize_coordinate(n.longitude, -180.0, 180.0, 126.978);
+        self.keep_awake.duration_minutes = snap(
+            self.keep_awake.duration_minutes,
+            &KEEP_AWAKE_DURATION_OPTIONS,
+            0,
+        );
     }
 }
 
@@ -480,6 +507,30 @@ mod tests {
         bad.normalize();
         assert_eq!(bad.night_color.latitude, 37.5665);
         assert_eq!(bad.night_color.longitude, 126.978);
+    }
+
+    #[test]
+    fn keep_awake_defaults_roundtrip_and_normalize() {
+        let c = Config::default();
+        assert!(!c.keep_awake.enabled);
+        assert!(!c.keep_awake.keep_display_on);
+        assert_eq!(c.keep_awake.duration_minutes, 0);
+        assert!(c.keep_awake.disable_on_battery);
+        assert_eq!(KEEP_AWAKE_DURATION_OPTIONS, [0, 30, 60, 120]);
+
+        let partial: Config =
+            serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
+        assert_eq!(partial.keep_awake, KeepAwakeConfig::default());
+
+        let mut custom = Config::default();
+        custom.keep_awake.enabled = true;
+        custom.keep_awake.keep_display_on = true;
+        custom.keep_awake.duration_minutes = 55;
+        custom.keep_awake.disable_on_battery = false;
+        custom.normalize();
+        assert_eq!(custom.keep_awake.duration_minutes, 60);
+        let text = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), custom);
     }
 
     #[test]

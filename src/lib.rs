@@ -4,6 +4,7 @@ pub mod cleaner;
 pub mod config;
 pub mod history;
 pub mod hotkey;
+pub mod keep_awake;
 pub mod log;
 pub mod memory;
 pub mod night_color;

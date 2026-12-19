@@ -18,9 +18,9 @@ use meter::meter_wndproc;
 
 use crate::app::App;
 use crate::config::{
-    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, LATE_NIGHT_KELVIN_OPTIONS,
-    NIGHT_HOUR_OPTIONS, NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS, NightScheduleMode,
-    PERCENT_OPTIONS, TrayClickAction,
+    CACHE_MIN_OPTIONS, Config, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, KEEP_AWAKE_DURATION_OPTIONS,
+    LATE_NIGHT_KELVIN_OPTIONS, NIGHT_HOUR_OPTIONS, NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS,
+    NightScheduleMode, PERCENT_OPTIONS, TrayClickAction,
 };
 use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
@@ -90,6 +90,7 @@ const ID_HISTORY_LIST: usize = 105;
 pub const ID_BTN_HISTORY_CLEAR: usize = 106;
 const ID_TREND: usize = 107;
 pub const ID_NAV_NIGHT: usize = 108;
+pub const ID_NAV_TOOLS: usize = 109;
 
 pub const ID_CHK_PHYSICAL: usize = 200;
 pub const ID_CMB_PHYSICAL: usize = 201;
@@ -129,12 +130,18 @@ pub const ID_EDIT_NIGHT_LAT: usize = 506;
 pub const ID_EDIT_NIGHT_LON: usize = 507;
 pub const ID_CMB_LATE_KELVIN: usize = 508;
 
+pub const ID_CHK_KEEP_AWAKE: usize = 600;
+pub const ID_CHK_KEEP_DISPLAY: usize = 601;
+pub const ID_CMB_KEEP_DURATION: usize = 602;
+pub const ID_CHK_KEEP_BATTERY: usize = 603;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
     Home,
     History,
     Night,
+    Tools,
     Settings,
 }
 
@@ -191,6 +198,7 @@ pub struct Ui {
     pub nav_home: HWND,
     pub nav_history: HWND,
     pub nav_night: HWND,
+    pub nav_tools: HWND,
     pub nav_settings: HWND,
 
     history_summary: HWND,
@@ -231,6 +239,16 @@ pub struct Ui {
     lbl_night_note: HWND,
     lbl_night_note2: HWND,
     lbl_night_note3: HWND,
+
+    tools_heading: HWND,
+    grp_keep_awake: HWND,
+    pub chk_keep_awake: HWND,
+    pub chk_keep_display: HWND,
+    lbl_keep_duration: HWND,
+    cmb_keep_duration: HWND,
+    pub chk_keep_battery: HWND,
+    lbl_keep_note: HWND,
+    lbl_keep_status: HWND,
 
     grp_auto: HWND,
     grp_targets: HWND,
@@ -409,6 +427,15 @@ pub fn create(parent: HWND) -> Ui {
         .iter()
         .map(|v| format!("{v}K"))
         .collect();
+    let keep_duration_items: Vec<String> = KEEP_AWAKE_DURATION_OPTIONS
+        .iter()
+        .map(|m| match *m {
+            0 => "무기한".to_string(),
+            60 => "1시간".to_string(),
+            120 => "2시간".to_string(),
+            v => format!("{v}분"),
+        })
+        .collect();
 
     let meter = unsafe {
         CreateWindowExW(
@@ -455,6 +482,7 @@ pub fn create(parent: HWND) -> Ui {
         nav_home: make_button(parent, "홈", ID_NAV_HOME, hinst, true),
         nav_history: make_button(parent, "기록", ID_NAV_HISTORY, hinst, true),
         nav_night: make_button(parent, "야간", ID_NAV_NIGHT, hinst, true),
+        nav_tools: make_button(parent, "도구", ID_NAV_TOOLS, hinst, true),
         nav_settings: make_button(parent, "설정", ID_NAV_SETTINGS, hinst, true),
 
         history_summary: make_label(parent, "정리 기록이 아직 없습니다", SS_CENTER, hinst),
@@ -541,6 +569,31 @@ pub fn create(parent: HWND) -> Ui {
             hinst,
         ),
 
+        tools_heading: make_label(parent, "도구", SS_LEFT, hinst),
+        grp_keep_awake: make_group(parent, "절전·화면 꺼짐 방지", hinst),
+        chk_keep_awake: make_checkbox(parent, "PC 절전 방지 사용", ID_CHK_KEEP_AWAKE, hinst),
+        chk_keep_display: make_checkbox(
+            parent,
+            "화면 꺼짐도 방지 (화면 켜짐 유지)",
+            ID_CHK_KEEP_DISPLAY,
+            hinst,
+        ),
+        lbl_keep_duration: make_label(parent, "유지 시간", SS_LEFT, hinst),
+        cmb_keep_duration: make_combo(parent, ID_CMB_KEEP_DURATION, &keep_duration_items, hinst),
+        chk_keep_battery: make_checkbox(
+            parent,
+            "배터리 사용 시 자동 해제",
+            ID_CHK_KEEP_BATTERY,
+            hinst,
+        ),
+        lbl_keep_note: make_label(
+            parent,
+            "절전 방지 중에는 시스템이 절전 모드로 들어가지 않습니다.\n화면 꺼짐 방지 옵션을 켜면 화면도 켜진 상태로 유지됩니다.\n트레이 메뉴에서도 빠르게 켜고 끌 수 있습니다.",
+            SS_LEFT,
+            hinst,
+        ),
+        lbl_keep_status: make_label(parent, "현재: 꺼짐", SS_LEFT, hinst),
+
         grp_auto: make_group(parent, "자동 정리", hinst),
         grp_targets: make_group(parent, "정리 항목", hinst),
         grp_general: make_group(parent, "일반", hinst),
@@ -615,6 +668,7 @@ impl Ui {
             set_font(self.nav_home, self.fonts.nav);
             set_font(self.nav_history, self.fonts.nav);
             set_font(self.nav_night, self.fonts.nav);
+            set_font(self.nav_tools, self.fonts.nav);
             set_font(self.nav_settings, self.fonts.nav);
             set_font(self.history_summary, self.fonts.body);
             set_font(self.history_list, self.fonts.body);
@@ -665,6 +719,16 @@ impl Ui {
             ] {
                 set_font(label, self.fonts.small);
             }
+
+            set_font(self.tools_heading, self.fonts.title);
+            set_font(self.grp_keep_awake, self.fonts.group);
+            set_font(self.chk_keep_awake, self.fonts.body);
+            set_font(self.chk_keep_display, self.fonts.body);
+            set_font(self.chk_keep_battery, self.fonts.body);
+            set_font(self.cmb_keep_duration, self.fonts.body);
+            set_font(self.lbl_keep_duration, self.fonts.body);
+            set_font(self.lbl_keep_note, self.fonts.small);
+            set_font(self.lbl_keep_status, self.fonts.body);
 
             for group in [self.grp_auto, self.grp_targets, self.grp_general] {
                 set_font(group, self.fonts.group);
@@ -771,6 +835,16 @@ impl Ui {
             &NIGHT_TRANSITION_OPTIONS,
             n.transition_minutes,
         );
+
+        let k = &cfg.keep_awake;
+        set_check(self.chk_keep_awake, k.enabled);
+        set_check(self.chk_keep_display, k.keep_display_on);
+        set_check(self.chk_keep_battery, k.disable_on_battery);
+        set_combo_by_value(
+            self.cmb_keep_duration,
+            &KEEP_AWAKE_DURATION_OPTIONS,
+            k.duration_minutes,
+        );
     }
 
     pub fn apply_enabled(&self, cfg: &Config, cleaning: bool) {
@@ -791,6 +865,10 @@ impl Ui {
         enable_window(self.cmb_night_end, night && !sunset);
         enable_window(self.edt_night_lat, night && sunset);
         enable_window(self.edt_night_lon, night && sunset);
+        let awake = cfg.keep_awake.enabled;
+        enable_window(self.chk_keep_display, awake);
+        enable_window(self.cmb_keep_duration, awake);
+        enable_window(self.chk_keep_battery, awake);
         enable_window(self.btn_clean, !cleaning && cfg.targets.any_enabled());
     }
 
@@ -998,11 +1076,30 @@ impl Ui {
         parse_longitude(&get_text(self.edt_night_lon))
     }
 
+    pub fn selected_keep_awake_duration(&self) -> Option<u32> {
+        combo_selected_value(self.cmb_keep_duration, &KEEP_AWAKE_DURATION_OPTIONS)
+    }
+
+    pub fn set_keep_awake_status(&self, enabled: bool, remaining_secs: Option<u64>) {
+        let text = if !enabled {
+            "현재: 꺼짐".to_string()
+        } else if let Some(secs) = remaining_secs {
+            format!(
+                "현재: 켜짐 · 남은 시간 {}",
+                crate::keep_awake::format_remaining(secs)
+            )
+        } else {
+            "현재: 켜짐 (무기한)".to_string()
+        };
+        set_text(self.lbl_keep_status, &text);
+    }
+
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         let show_home = page == Page::Home;
         let show_history = page == Page::History;
         let show_night = page == Page::Night;
+        let show_tools = page == Page::Tools;
         let show_settings = page == Page::Settings;
         let home = [
             self.meter,
@@ -1051,6 +1148,17 @@ impl Ui {
             self.lbl_night_note,
             self.lbl_night_note2,
             self.lbl_night_note3,
+        ];
+        let tools_controls = [
+            self.tools_heading,
+            self.grp_keep_awake,
+            self.chk_keep_awake,
+            self.chk_keep_display,
+            self.lbl_keep_duration,
+            self.cmb_keep_duration,
+            self.chk_keep_battery,
+            self.lbl_keep_note,
+            self.lbl_keep_status,
         ];
         let settings = [
             self.grp_auto,
@@ -1101,6 +1209,9 @@ impl Ui {
         for hwnd in night_controls {
             show_control(hwnd, show_night);
         }
+        for hwnd in tools_controls {
+            show_control(hwnd, show_tools);
+        }
         for hwnd in settings {
             show_control(hwnd, show_settings);
         }
@@ -1108,6 +1219,7 @@ impl Ui {
             let _ = InvalidateRect(Some(self.nav_home), None, true);
             let _ = InvalidateRect(Some(self.nav_history), None, true);
             let _ = InvalidateRect(Some(self.nav_night), None, true);
+            let _ = InvalidateRect(Some(self.nav_tools), None, true);
             let _ = InvalidateRect(Some(self.nav_settings), None, true);
         }
     }
@@ -1123,10 +1235,11 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     }
     let combo_h = 200;
 
-    place_rect(ui.nav_home, 12, 4, 88, 24, dpi);
-    place_rect(ui.nav_history, 106, 4, 88, 24, dpi);
-    place_rect(ui.nav_night, 200, 4, 88, 24, dpi);
-    place_rect(ui.nav_settings, 294, 4, 88, 24, dpi);
+    place_rect(ui.nav_home, 12, 4, 72, 24, dpi);
+    place_rect(ui.nav_history, 88, 4, 72, 24, dpi);
+    place_rect(ui.nav_night, 164, 4, 72, 24, dpi);
+    place_rect(ui.nav_tools, 240, 4, 72, 24, dpi);
+    place_rect(ui.nav_settings, 316, 4, 72, 24, dpi);
 
     // Home page.
     place_rect(ui.home_heading, 20, 34, 210, 20, dpi);
@@ -1184,6 +1297,17 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.lbl_night_note, 24, 246, 352, 54, dpi);
     place_rect(ui.lbl_night_note2, 24, 302, 352, 28, dpi);
     place_rect(ui.lbl_night_note3, 24, 332, 352, 28, dpi);
+
+    // Tools page.
+    place_rect(ui.tools_heading, 16, 34, 368, 20, dpi);
+    place_rect(ui.grp_keep_awake, 12, 58, 376, 208, dpi);
+    place_rect(ui.chk_keep_awake, 24, 78, 352, 18, dpi);
+    place_rect(ui.chk_keep_display, 24, 102, 352, 18, dpi);
+    place_rect(ui.lbl_keep_duration, 24, 130, 64, 16, dpi);
+    move_control(ui.cmb_keep_duration, 94, 127, 110, combo_h, dpi);
+    place_rect(ui.chk_keep_battery, 24, 152, 352, 18, dpi);
+    place_rect(ui.lbl_keep_note, 24, 178, 352, 48, dpi);
+    place_rect(ui.lbl_keep_status, 24, 234, 352, 18, dpi);
 
     // Settings page: three group boxes.
     place_rect(ui.grp_auto, 12, 32, 376, 134, dpi);
@@ -1298,6 +1422,7 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
             ID_NAV_HOME => ui.page == Page::Home,
             ID_NAV_HISTORY => ui.page == Page::History,
             ID_NAV_NIGHT => ui.page == Page::Night,
+            ID_NAV_TOOLS => ui.page == Page::Tools,
             _ => ui.page == Page::Settings,
         };
         let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
@@ -1331,6 +1456,7 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
             ID_NAV_HOME => "홈",
             ID_NAV_HISTORY => "기록",
             ID_NAV_NIGHT => "야간",
+            ID_NAV_TOOLS => "도구",
             _ => "설정",
         };
         let mut text: Vec<u16> = title.encode_utf16().collect();

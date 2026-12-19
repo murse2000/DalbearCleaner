@@ -57,6 +57,7 @@ pub enum TrayCommand {
     ToggleAutoPause = 7,
     OpenDataFolder = 8,
     PurgeCache = 9,
+    KeepAwake = 10,
 }
 
 impl TrayCommand {
@@ -71,6 +72,7 @@ impl TrayCommand {
             7 => Some(Self::ToggleAutoPause),
             8 => Some(Self::OpenDataFolder),
             9 => Some(Self::PurgeCache),
+            10 => Some(Self::KeepAwake),
             _ => None,
         }
     }
@@ -303,6 +305,24 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             TrayCommand::ToggleAutoPause as usize,
             w!("자동 정리 일시 중지"),
         );
+        let keep_awake = app
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keep_awake
+            .enabled;
+        let keep_awake_flags = if keep_awake {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let _ = AppendMenuW(
+            menu,
+            keep_awake_flags,
+            TrayCommand::KeepAwake as usize,
+            w!("PC 절전 방지"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         if let Some(label) = app.update_state.menu_install_label() {
             let label_w = wide(&label);
@@ -384,6 +404,7 @@ fn show_context_menu(app: &mut App, x: i32, y: i32) {
             Some(TrayCommand::CleanNow) => app.request_clean(),
             Some(TrayCommand::PurgeCache) => app.request_cache_purge(),
             Some(TrayCommand::ToggleAutoPause) => app.toggle_auto_pause(),
+            Some(TrayCommand::KeepAwake) => app.toggle_keep_awake(),
             Some(TrayCommand::InstallUpdate) => app.confirm_install_update(),
             Some(TrayCommand::CheckUpdate) => app.request_update_check_manual(),
             Some(TrayCommand::OpenDataFolder) => app.open_data_folder(),
@@ -467,6 +488,15 @@ mod tests {
         assert!(tip.contains("DalbearCleaner"));
         assert!(tip.contains(CLEANING_TIP_TEXT));
         assert!(tip.encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn tray_command_keep_awake_id_roundtrips() {
+        assert_eq!(
+            TrayCommand::from_id(TrayCommand::KeepAwake as u32),
+            Some(TrayCommand::KeepAwake)
+        );
+        assert_eq!(TrayCommand::from_id(9), Some(TrayCommand::PurgeCache));
     }
 
     #[test]
