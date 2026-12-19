@@ -27,6 +27,7 @@ pub struct Config {
     pub night_color: NightColorConfig,
     pub keep_awake: KeepAwakeConfig,
     pub clipboard: ClipboardConfig,
+    pub hotkeys: HotkeysConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -250,6 +251,96 @@ impl Default for ClipboardConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyChord {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub key: u32,
+}
+
+pub const DEFAULT_CLEAN_HOTKEY: HotkeyChord = HotkeyChord {
+    ctrl: true,
+    alt: true,
+    shift: false,
+    win: false,
+    key: b'M' as u32,
+};
+
+pub const DEFAULT_CLIPBOARD_HOTKEY: HotkeyChord = HotkeyChord {
+    ctrl: true,
+    alt: true,
+    shift: false,
+    win: false,
+    key: b'V' as u32,
+};
+
+impl Default for HotkeyChord {
+    fn default() -> Self {
+        DEFAULT_CLEAN_HOTKEY
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub clean: HotkeyChord,
+    pub clipboard: HotkeyChord,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            clean: DEFAULT_CLEAN_HOTKEY,
+            clipboard: DEFAULT_CLIPBOARD_HOTKEY,
+        }
+    }
+}
+
+pub fn hotkey_key_name(key: u32) -> Option<String> {
+    match key {
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(key).map(|c| c.to_string()),
+        0x70..=0x7B => Some(format!("F{}", key - 0x70 + 1)),
+        _ => None,
+    }
+}
+
+impl HotkeyChord {
+    /// Ctrl, Alt or Win is required; Shift alone is rejected.
+    pub fn has_primary_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.win
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.has_primary_modifier() && hotkey_key_name(self.key).is_some()
+    }
+
+    pub fn label(&self) -> String {
+        let mut text = String::new();
+        for (enabled, name) in [
+            (self.ctrl, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.shift, "Shift"),
+            (self.win, "Win"),
+        ] {
+            if enabled {
+                if !text.is_empty() {
+                    text.push('+');
+                }
+                text.push_str(name);
+            }
+        }
+        let key = hotkey_key_name(self.key).unwrap_or_else(|| "?".to_string());
+        if !text.is_empty() {
+            text.push('+');
+        }
+        text.push_str(&key);
+        text
+    }
+}
+
 impl Config {
     /// Clamp numeric fields to the values offered by the UI.
     pub fn normalize(&mut self) {
@@ -280,6 +371,17 @@ impl Config {
         );
         self.clipboard.max_items =
             snap(self.clipboard.max_items, &CLIPBOARD_MAX_ITEMS_OPTIONS, 1000);
+        let h = &mut self.hotkeys;
+        if !h.clean.is_valid() {
+            h.clean = DEFAULT_CLEAN_HOTKEY;
+        }
+        if !h.clipboard.is_valid() {
+            h.clipboard = DEFAULT_CLIPBOARD_HOTKEY;
+        }
+        if h.clean == h.clipboard {
+            h.clean = DEFAULT_CLEAN_HOTKEY;
+            h.clipboard = DEFAULT_CLIPBOARD_HOTKEY;
+        }
     }
 }
 
@@ -587,6 +689,77 @@ mod tests {
         assert_eq!(custom.clipboard.max_items, 3000);
         let text = serde_json::to_string(&custom).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), custom);
+    }
+
+    #[test]
+    fn hotkeys_default_label_and_normalize() {
+        let c = Config::default();
+        assert_eq!(c.hotkeys, HotkeysConfig::default());
+        assert_eq!(c.hotkeys.clean, DEFAULT_CLEAN_HOTKEY);
+        assert_eq!(c.hotkeys.clipboard, DEFAULT_CLIPBOARD_HOTKEY);
+        assert_eq!(c.hotkeys.clean.label(), "Ctrl+Alt+M");
+        assert_eq!(c.hotkeys.clipboard.label(), "Ctrl+Alt+V");
+        assert_eq!(
+            HotkeyChord {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                win: false,
+                key: 0x70
+            }
+            .label(),
+            "Ctrl+Shift+F1"
+        );
+        assert_eq!(
+            HotkeyChord {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: true,
+                key: b'7' as u32
+            }
+            .label(),
+            "Win+7"
+        );
+
+        let partial: Config =
+            serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
+        assert_eq!(partial.hotkeys, HotkeysConfig::default());
+
+        let mut custom = Config::default();
+        custom.hotkeys.clean = HotkeyChord {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            key: 0x7B, // F12
+        };
+        let text = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), custom);
+
+        // Invalid modifiers/key and duplicate chords fall back to defaults.
+        let mut invalid = Config::default();
+        invalid.hotkeys.clean = HotkeyChord {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            win: false,
+            key: b'K' as u32,
+        };
+        invalid.hotkeys.clipboard = HotkeyChord {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            key: 0x20, // Space is not in the supported key set
+        };
+        invalid.normalize();
+        assert_eq!(invalid.hotkeys, HotkeysConfig::default());
+
+        let mut duplicate = Config::default();
+        duplicate.hotkeys.clipboard = DEFAULT_CLEAN_HOTKEY;
+        duplicate.normalize();
+        assert_eq!(duplicate.hotkeys, HotkeysConfig::default());
     }
 
     #[test]

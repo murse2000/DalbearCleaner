@@ -68,6 +68,7 @@ pub const WM_APP_UPDATE_EXIT: u32 = WM_APP + 6;
 pub const WM_APP_AUTOSTART_DONE: u32 = WM_APP + 7;
 pub const WM_APP_HISTORY_CLEARED: u32 = WM_APP + 8;
 pub const WM_APP_CLIPBOARD_SYNC: u32 = WM_APP + 9;
+pub const WM_APP_HOTKEY_SYNC: u32 = WM_APP + 10;
 
 const TIMER_INSTALLED_NOTIFY: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
@@ -144,6 +145,7 @@ pub struct App {
     keep_awake_deadline: Option<Instant>,
     keep_awake_auto_retry_at: Option<Instant>,
     clipboard_window: ui::ClipboardWindow,
+    hotkey_window: ui::HotkeyWindow,
     clipboard_save_error_at: Option<Instant>,
 }
 
@@ -180,6 +182,7 @@ impl App {
             keep_awake_deadline: None,
             keep_awake_auto_retry_at: None,
             clipboard_window: ui::ClipboardWindow::default(),
+            hotkey_window: ui::HotkeyWindow::default(),
             clipboard_save_error_at: None,
         }
     }
@@ -210,6 +213,7 @@ impl App {
 
         self.ui = ui::create(self.hwnd);
         self.clipboard_window.init(self.shared.clone(), self.hwnd);
+        self.hotkey_window.init(self.shared.clone(), self.hwnd);
         let cfg = self
             .shared
             .config
@@ -243,7 +247,7 @@ impl App {
         self.ui.refresh_history(&history_snapshot);
 
         if cfg.general.hotkey_enabled
-            && let Err(err) = crate::hotkey::register(self.hwnd)
+            && let Err(err) = crate::hotkey::register(self.hwnd, &cfg.hotkeys.clean)
         {
             log::error(&format!("전역 단축키 등록 실패: {err}"));
             ui::set_check(self.ui.chk_hotkey, false);
@@ -258,7 +262,7 @@ impl App {
         }
 
         if cfg.clipboard.open_hotkey_enabled
-            && let Err(err) = crate::hotkey::register_clipboard(self.hwnd)
+            && let Err(err) = crate::hotkey::register_clipboard(self.hwnd, &cfg.hotkeys.clipboard)
         {
             log::error(&format!("클립보드 단축키 등록 실패: {err}"));
             ui::set_check(self.ui.chk_clipboard_hotkey, false);
@@ -388,8 +392,9 @@ impl App {
     }
 
     pub fn set_hotkey_enabled(&mut self, want: bool) {
+        let chord = self.config_snapshot().hotkeys.clean;
         if want {
-            if let Err(err) = crate::hotkey::register(self.hwnd) {
+            if let Err(err) = crate::hotkey::register(self.hwnd, &chord) {
                 log::error(&format!("전역 단축키 등록 실패: {err}"));
                 ui::set_check(self.ui.chk_hotkey, false);
                 self.balloon("전역 단축키 등록 실패", &err, NIIF_ERROR);
@@ -405,7 +410,7 @@ impl App {
                 log::error(&format!("전역 단축키 해제 실패: {err}"));
             }
             if !self.update_config(|c| c.general.hotkey_enabled = false)
-                && let Err(err) = crate::hotkey::register(self.hwnd)
+                && let Err(err) = crate::hotkey::register(self.hwnd, &chord)
             {
                 log::error(&format!("전역 단축키 재등록 실패: {err}"));
                 // Re-registration failed after the save failure was rolled back.
@@ -615,6 +620,7 @@ impl App {
         self.ui.set_tray_hint(candidate.general.tray_click_action);
         self.sync_keep_awake(&candidate, true);
         self.update_clipboard_status();
+        self.hotkey_window.refresh_from_config();
     }
 
     fn notify_config_save_failure(&mut self, err: &str) {
@@ -768,9 +774,19 @@ impl App {
         self.clipboard_window.open_with_target(target);
     }
 
+    pub fn open_hotkey_window(&mut self) {
+        self.hotkey_window.open();
+    }
+
+    fn on_hotkey_sync(&mut self) {
+        let cfg = self.config_snapshot();
+        self.ui.set_clipboard_note(&cfg.hotkeys.clipboard.label());
+    }
+
     fn set_clipboard_hotkey_enabled(&mut self, want: bool) {
+        let chord = self.config_snapshot().hotkeys.clipboard;
         if want {
-            if let Err(err) = crate::hotkey::register_clipboard(self.hwnd) {
+            if let Err(err) = crate::hotkey::register_clipboard(self.hwnd, &chord) {
                 log::error(&format!("클립보드 단축키 등록 실패: {err}"));
                 ui::set_check(self.ui.chk_clipboard_hotkey, false);
                 self.balloon("클립보드 단축키 등록 실패", &err, NIIF_ERROR);
@@ -786,7 +802,7 @@ impl App {
                 log::error(&format!("클립보드 단축키 해제 실패: {err}"));
             }
             if !self.update_config(|c| c.clipboard.open_hotkey_enabled = false)
-                && let Err(err) = crate::hotkey::register_clipboard(self.hwnd)
+                && let Err(err) = crate::hotkey::register_clipboard(self.hwnd, &chord)
             {
                 log::error(&format!("클립보드 단축키 재등록 실패: {err}"));
                 ui::set_check(self.ui.chk_clipboard_hotkey, false);
@@ -1340,6 +1356,11 @@ impl App {
                     }
                 }
             }
+            ui::ID_BTN_HOTKEYS => {
+                if code == BN_CLICKED {
+                    self.open_hotkey_window();
+                }
+            }
             ui::ID_BTN_DEFAULTS if code == BN_CLICKED => {
                 self.restore_defaults();
             }
@@ -1575,6 +1596,7 @@ mod tests {
         assert_eq!(cfg.night_color, crate::config::NightColorConfig::default());
         assert_eq!(cfg.keep_awake, crate::config::KeepAwakeConfig::default());
         assert_eq!(cfg.clipboard, crate::config::ClipboardConfig::default());
+        assert_eq!(cfg.hotkeys, crate::config::HotkeysConfig::default());
         assert_eq!(cfg.auto_clean, crate::config::AutoCleanConfig::default());
         assert_eq!(cfg.targets, crate::config::TargetConfig::default());
 

@@ -65,6 +65,7 @@ unsafe extern "system" fn main_wndproc(
                 crate::keep_awake::release();
                 let _ = RemoveClipboardFormatListener(hwnd);
                 app.clipboard_window.destroy();
+                app.hotkey_window.destroy();
                 app.tray.remove();
                 if let Err(err) = crate::hotkey::unregister(hwnd) {
                     log::warn(&format!("전역 단축키 해제 실패: {err}"));
@@ -195,6 +196,10 @@ unsafe extern "system" fn main_wndproc(
                 app.on_clipboard_sync();
                 LRESULT(0)
             }
+            WM_APP_HOTKEY_SYNC => {
+                app.on_hotkey_sync();
+                LRESULT(0)
+            }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
@@ -203,6 +208,7 @@ unsafe extern "system" fn main_wndproc(
                     crate::keep_awake::release();
                     let _ = RemoveClipboardFormatListener(hwnd);
                     app.clipboard_window.destroy();
+                    app.hotkey_window.destroy();
                     app.tray.remove();
                     PostQuitMessage(0);
                 }
@@ -299,9 +305,12 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
         if ret.0 == -1 {
             break 1;
         }
-        // Tab/Shift+Tab and arrow-key navigation between child controls, plus
-        // Enter/Esc/Ctrl+1..9 accelerators while the clipboard window is active.
+        // Enter/Esc/Ctrl+1..9 accelerators while the clipboard window is active,
+        // and key capture while the hotkey window is setting a chord.
         if unsafe { (*app_ptr).clipboard_window.translate_accelerator(&msg) } {
+            continue;
+        }
+        if unsafe { (*app_ptr).hotkey_window.pre_translate_key(&msg) } {
             continue;
         }
         if unsafe { IsDialogMessageW(hwnd, &msg) }.as_bool() {
@@ -313,6 +322,10 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
         {
             continue;
         }
+        let hotkey_hwnd = unsafe { (*app_ptr).hotkey_window.hwnd() };
+        if !hotkey_hwnd.0.is_null() && unsafe { IsDialogMessageW(hotkey_hwnd, &msg) }.as_bool() {
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -321,6 +334,7 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
 
     unsafe {
         (*app_ptr).clipboard_window.destroy();
+        (*app_ptr).hotkey_window.destroy();
         (*app_ptr).shared.restore_night_color();
         crate::keep_awake::release();
         drop(Box::from_raw(app_ptr));

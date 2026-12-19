@@ -3,10 +3,12 @@
 mod clipboard_window;
 mod controls;
 mod format;
+mod hotkey_window;
 mod meter;
 mod trend;
 
 pub use clipboard_window::ClipboardWindow;
+pub use hotkey_window::HotkeyWindow;
 
 pub use controls::{
     combo_selected_value, enable_window, focus_next_control, is_checked, set_check,
@@ -22,9 +24,9 @@ use meter::meter_wndproc;
 use crate::app::App;
 use crate::config::{
     CACHE_MIN_OPTIONS, CLIPBOARD_MAX_ITEMS_OPTIONS, CLIPBOARD_RETENTION_OPTIONS, Config,
-    FREE_MAX_OPTIONS, INTERVAL_OPTIONS, KEEP_AWAKE_DURATION_OPTIONS, LATE_NIGHT_KELVIN_OPTIONS,
-    NIGHT_HOUR_OPTIONS, NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS, NightScheduleMode,
-    PERCENT_OPTIONS, TrayClickAction,
+    DEFAULT_CLIPBOARD_HOTKEY, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, KEEP_AWAKE_DURATION_OPTIONS,
+    LATE_NIGHT_KELVIN_OPTIONS, NIGHT_HOUR_OPTIONS, NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS,
+    NightScheduleMode, PERCENT_OPTIONS, TrayClickAction,
 };
 use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
@@ -123,6 +125,7 @@ pub const ID_CHK_AUTO_UPDATE: usize = 402;
 pub const ID_BTN_UPDATE: usize = 403;
 pub const ID_BTN_DEFAULTS: usize = 404;
 pub const ID_CHK_HOTKEY: usize = 406;
+pub const ID_BTN_HOTKEYS: usize = 407;
 
 pub const ID_CHK_NIGHT_ENABLED: usize = 500;
 pub const ID_CMB_NIGHT_KELVIN: usize = 501;
@@ -310,6 +313,7 @@ pub struct Ui {
     pub chk_autostart: HWND,
     pub chk_auto_update: HWND,
     pub chk_hotkey: HWND,
+    btn_hotkeys: HWND,
     lbl_version: HWND,
     btn_update: HWND,
     btn_defaults: HWND,
@@ -361,6 +365,15 @@ pub fn register_classes(hinst: HINSTANCE) {
             ..Default::default()
         };
         let _ = RegisterClassExW(&clipboard_wc);
+        let hotkeys_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(hotkey_window::hotkey_wndproc),
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: w!("DalbearHotkeys"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&hotkeys_wc);
     }
 }
 
@@ -661,7 +674,7 @@ pub fn create(parent: HWND) -> Ui {
         cmb_clipboard_max: make_combo(parent, ID_CMB_CLIPBOARD_MAX, &clipboard_max_items, hinst),
         lbl_clipboard_note: make_label(
             parent,
-            "텍스트·링크(URL)·파일 목록을 자동 기록합니다. 비밀번호 관리자·카드/주민번호는 저장하지 않으며 이미지는 제외됩니다.\n기록 창에서 Enter로 바로 붙여넣기, Ctrl+1~9로 빠른 붙여넣기. 전역 단축키는 Ctrl+Alt+V입니다.",
+            &clipboard_note_text(&DEFAULT_CLIPBOARD_HOTKEY.label()),
             SS_LEFT,
             hinst,
         ),
@@ -713,12 +726,8 @@ pub fn create(parent: HWND) -> Ui {
         cmb_tray_click: make_combo(parent, ID_CMB_TRAY_CLICK, &tray_click_items, hinst),
         chk_autostart: make_checkbox(parent, "Windows 시작 시 실행", ID_CHK_AUTOSTART, hinst),
         chk_auto_update: make_checkbox(parent, "업데이트 자동 확인", ID_CHK_AUTO_UPDATE, hinst),
-        chk_hotkey: make_checkbox(
-            parent,
-            "전역 단축키로 즉시 정리 (Ctrl+Alt+M)",
-            ID_CHK_HOTKEY,
-            hinst,
-        ),
+        chk_hotkey: make_checkbox(parent, "전역 단축키로 즉시 정리", ID_CHK_HOTKEY, hinst),
+        btn_hotkeys: make_button(parent, "단축키 변경", ID_BTN_HOTKEYS, hinst, false),
         lbl_version: make_label(
             parent,
             &format!("버전 v{}", current_version()),
@@ -872,6 +881,7 @@ impl Ui {
             set_font(self.lbl_targets_note, self.fonts.small);
             set_font(self.lbl_version, self.fonts.small);
             set_font(self.btn_update, self.fonts.body);
+            set_font(self.btn_hotkeys, self.fonts.body);
             set_font(self.btn_defaults, self.fonts.body);
             set_font(self.lbl_update_status, self.fonts.small);
         }
@@ -953,6 +963,7 @@ impl Ui {
             &CLIPBOARD_MAX_ITEMS_OPTIONS,
             cp.max_items,
         );
+        self.set_clipboard_note(&cfg.hotkeys.clipboard.label());
     }
 
     pub fn apply_enabled(&self, cfg: &Config, cleaning: bool) {
@@ -1225,6 +1236,10 @@ impl Ui {
         set_text(self.lbl_clipboard_status, &text);
     }
 
+    pub fn set_clipboard_note(&self, chord_label: &str) {
+        set_text(self.lbl_clipboard_note, &clipboard_note_text(chord_label));
+    }
+
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         let show_home = page == Page::Home;
@@ -1337,6 +1352,7 @@ impl Ui {
             self.chk_autostart,
             self.chk_auto_update,
             self.chk_hotkey,
+            self.btn_hotkeys,
             self.lbl_version,
             self.btn_update,
             self.btn_defaults,
@@ -1529,7 +1545,8 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     move_control(ui.cmb_tray_click, 140, 301, 130, combo_h, dpi);
     place_rect(ui.chk_autostart, 24, 323, 352, 18, dpi);
     place_rect(ui.chk_auto_update, 24, 342, 352, 18, dpi);
-    place_rect(ui.chk_hotkey, 24, 361, 352, 18, dpi);
+    place_rect(ui.chk_hotkey, 24, 361, 190, 18, dpi);
+    place_rect(ui.btn_hotkeys, 218, 357, 100, 24, dpi);
     place_rect(ui.lbl_version, 24, 385, 100, 16, dpi);
     place_rect(ui.btn_defaults, 150, 381, 80, 24, dpi);
     place_rect(ui.btn_update, 238, 381, 124, 24, dpi);
@@ -1539,6 +1556,12 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
         let _ = InvalidateRect(Some(ui.meter), None, false);
         let _ = InvalidateRect(Some(ui.trend), None, false);
     }
+}
+
+fn clipboard_note_text(chord_label: &str) -> String {
+    format!(
+        "텍스트·링크(URL)·파일 목록을 자동 기록합니다. 비밀번호 관리자·카드/주민번호는 저장하지 않으며 이미지는 제외됩니다.\n기록 창에서 Enter로 바로 붙여넣기, Ctrl+1~9로 빠른 붙여넣기. 전역 단축키는 {chord_label}입니다."
+    )
 }
 
 pub fn get_dpi(hwnd: HWND) -> u32 {
