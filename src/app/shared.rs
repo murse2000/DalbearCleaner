@@ -6,12 +6,13 @@ use crate::clipboard_history::ClipboardHistory;
 use crate::config::Config;
 use crate::history::{CleanHistory, CleanRecord};
 use crate::memory::Metrics;
+use crate::save_worker::SaveWorker;
 use crate::trend::Trend;
 use crate::updater::UpdateState;
 use crate::util::wide;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{
@@ -51,6 +52,9 @@ pub struct Shared {
     pub clipboard_paused: AtomicBool,
     /// Clipboard sequence number written by this app; matching updates are ignored.
     pub clipboard_ignore_seq: AtomicU32,
+    /// Debounced background writer for `clipboard.bin`.
+    clipboard_saver: Mutex<Option<SaveWorker<ClipboardHistory>>>,
+    pub clipboard_save_error: Mutex<Option<String>>,
     history_clear_requested: AtomicBool,
     history_clear_busy: AtomicBool,
     pub(super) history_clear_result: Mutex<Option<Result<CleanHistory, String>>>,
@@ -79,6 +83,8 @@ impl Shared {
             auto_clean_paused: AtomicBool::new(false),
             clipboard_paused: AtomicBool::new(false),
             clipboard_ignore_seq: AtomicU32::new(0),
+            clipboard_saver: Mutex::new(None),
+            clipboard_save_error: Mutex::new(None),
             history_clear_requested: AtomicBool::new(false),
             history_clear_busy: AtomicBool::new(false),
             history_clear_result: Mutex::new(None),
@@ -206,6 +212,60 @@ impl Shared {
 
     pub fn set_clipboard_paused(&self, paused: bool) {
         self.clipboard_paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Start the debounced background writer for clipboard history.
+    pub fn start_clipboard_saver(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let worker = SaveWorker::spawn(
+            Duration::from_millis(700),
+            crate::clipboard_history::save,
+            move |err| {
+                if let Some(shared) = weak.upgrade() {
+                    *shared
+                        .clipboard_save_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    post_to_ui(&shared, super::WM_APP_CLIPBOARD_SAVE_FAILED, 0, 0);
+                }
+            },
+        );
+        *self
+            .clipboard_saver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(worker);
+    }
+
+    /// Queue a clipboard history snapshot for debounced background persistence.
+    pub fn schedule_clipboard_save(&self, snapshot: ClipboardHistory) {
+        let guard = self
+            .clipboard_saver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = guard.as_ref() {
+            worker.schedule(snapshot);
+            return;
+        }
+        drop(guard);
+        if let Err(err) = crate::clipboard_history::save(&snapshot) {
+            *self
+                .clipboard_save_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(err);
+        }
+    }
+
+    /// Persist pending clipboard changes and stop the saver thread (idempotent).
+    pub fn shutdown_clipboard_saver(&self) {
+        let worker = self
+            .clipboard_saver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut worker) = worker {
+            worker.flush();
+            worker.shutdown();
+        }
     }
 
     /// Queue a history clear for the engine thread (single history writer).

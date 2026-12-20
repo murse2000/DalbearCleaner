@@ -703,13 +703,7 @@ impl ClipboardWindow {
     }
 
     fn save_and_notify(&mut self, shared: &Shared, snapshot: &ClipboardHistory) {
-        if let Err(err) = clipboard_history::save(snapshot) {
-            log::error(&format!("클립보드 기록 저장 실패: {err}"));
-            self.show_error(
-                "클립보드 기록 저장 실패",
-                &format!("클립보드 기록을 저장하지 못했습니다.\n{err}"),
-            );
-        }
+        shared.schedule_clipboard_save(snapshot.clone());
         if let Some(main) = shared.hwnd() {
             unsafe {
                 let _ = PostMessageW(

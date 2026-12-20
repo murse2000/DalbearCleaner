@@ -10,6 +10,7 @@ pub mod keep_awake;
 pub mod log;
 pub mod memory;
 pub mod night_color;
+pub mod save_worker;
 pub mod scheduler;
 pub mod tray;
 pub mod trend;

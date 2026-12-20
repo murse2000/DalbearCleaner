@@ -63,6 +63,7 @@ unsafe extern "system" fn main_wndproc(
                 app.shared.wake();
                 app.shared.restore_night_color();
                 crate::keep_awake::release();
+                app.shared.shutdown_clipboard_saver();
                 let _ = RemoveClipboardFormatListener(hwnd);
                 app.clipboard_window.destroy();
                 app.hotkey_window.destroy();
@@ -200,12 +201,17 @@ unsafe extern "system" fn main_wndproc(
                 app.on_hotkey_sync();
                 LRESULT(0)
             }
+            WM_APP_CLIPBOARD_SAVE_FAILED => {
+                app.on_clipboard_save_failed();
+                LRESULT(0)
+            }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
                     app.shared.shutdown.store(true, Ordering::SeqCst);
                     app.shared.restore_night_color();
                     crate::keep_awake::release();
+                    app.shared.shutdown_clipboard_saver();
                     let _ = RemoveClipboardFormatListener(hwnd);
                     app.clipboard_window.destroy();
                     app.hotkey_window.destroy();
@@ -333,6 +339,7 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
     };
 
     unsafe {
+        (*app_ptr).shared.shutdown_clipboard_saver();
         (*app_ptr).clipboard_window.destroy();
         (*app_ptr).hotkey_window.destroy();
         (*app_ptr).shared.restore_night_color();

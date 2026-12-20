@@ -69,6 +69,7 @@ pub const WM_APP_AUTOSTART_DONE: u32 = WM_APP + 7;
 pub const WM_APP_HISTORY_CLEARED: u32 = WM_APP + 8;
 pub const WM_APP_CLIPBOARD_SYNC: u32 = WM_APP + 9;
 pub const WM_APP_HOTKEY_SYNC: u32 = WM_APP + 10;
+pub const WM_APP_CLIPBOARD_SAVE_FAILED: u32 = WM_APP + 11;
 
 const TIMER_INSTALLED_NOTIFY: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
@@ -158,6 +159,7 @@ impl App {
         clipboard: ClipboardHistory,
     ) -> Self {
         let shared = Arc::new(Shared::new(config));
+        shared.start_clipboard_saver();
         *shared.history.lock().unwrap_or_else(|e| e.into_inner()) = history;
         *shared
             .clipboard_history
@@ -818,28 +820,28 @@ impl App {
         }
     }
 
-    fn persist_clipboard(&mut self, snapshot: &ClipboardHistory) -> bool {
-        match clipboard_history::save(snapshot) {
-            Ok(()) => {
-                self.clipboard_save_error_at = None;
-                true
-            }
-            Err(err) => {
-                log::error(&format!("클립보드 기록 저장 실패: {err}"));
-                let now = Instant::now();
-                if self
-                    .clipboard_save_error_at
-                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
-                {
-                    self.clipboard_save_error_at = Some(now);
-                    self.balloon(
-                        "클립보드 기록 저장 실패",
-                        &format!("클립보드 기록을 저장하지 못했습니다.\n{err}"),
-                        NIIF_ERROR,
-                    );
-                }
-                false
-            }
+    fn on_clipboard_save_failed(&mut self) {
+        let err = self
+            .shared
+            .clipboard_save_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(err) = err else {
+            return;
+        };
+        log::error(&format!("클립보드 기록 저장 실패: {err}"));
+        let now = Instant::now();
+        if self
+            .clipboard_save_error_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+        {
+            self.clipboard_save_error_at = Some(now);
+            self.balloon(
+                "클립보드 기록 저장 실패",
+                &format!("클립보드 기록을 저장하지 못했습니다.\n{err}"),
+                NIIF_ERROR,
+            );
         }
     }
 
@@ -856,7 +858,7 @@ impl App {
             guard.enforce_budget();
             guard.clone()
         };
-        self.persist_clipboard(&snapshot);
+        self.shared.schedule_clipboard_save(snapshot);
         self.clipboard_window.refresh_if_visible();
         self.update_clipboard_status();
     }
@@ -908,7 +910,7 @@ impl App {
             guard.enforce_budget();
             guard.clone()
         };
-        self.persist_clipboard(&snapshot);
+        self.shared.schedule_clipboard_save(snapshot);
         self.update_clipboard_status();
         self.clipboard_window.refresh_if_visible();
     }
