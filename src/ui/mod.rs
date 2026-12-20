@@ -1,5 +1,6 @@
 //! Win32 UI: controls, layout, pages and GDI drawing.
 
+mod app_picker;
 mod clipboard_protect;
 mod clipboard_window;
 mod controls;
@@ -28,15 +29,16 @@ use crate::config::{
     CACHE_MIN_OPTIONS, CLIPBOARD_MAX_ITEMS_OPTIONS, CLIPBOARD_RETENTION_OPTIONS, Config,
     DEFAULT_CLIPBOARD_HOTKEY, FREE_MAX_OPTIONS, INTERVAL_OPTIONS, KEEP_AWAKE_DURATION_OPTIONS,
     LATE_NIGHT_KELVIN_OPTIONS, NIGHT_HOUR_OPTIONS, NIGHT_KELVIN_OPTIONS, NIGHT_TRANSITION_OPTIONS,
-    NightScheduleMode, PERCENT_OPTIONS, TrayClickAction,
+    NightScheduleMode, PERCENT_OPTIONS, ThemeMode, TrayClickAction,
 };
 use crate::history::{self, CleanHistory};
 use crate::memory::Metrics;
+use crate::theme;
 use crate::updater::{UpdateState, current_version};
 use crate::util::{format_int, format_percent, wide};
 use std::ffi::c_void;
 use std::mem::size_of;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
@@ -74,20 +76,6 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 const LOGICAL_WIDTH: i32 = 400;
 const LOGICAL_HEIGHT: i32 = 448;
-
-const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
-    COLORREF(r | (g << 8) | (b << 16))
-}
-
-pub const COLOR_BG: COLORREF = rgb(255, 255, 255);
-pub const COLOR_TEXT: COLORREF = rgb(32, 32, 32);
-const COLOR_MUTED: COLORREF = rgb(112, 112, 112);
-const COLOR_ACCENT: COLORREF = rgb(30, 120, 210);
-const COLOR_ACCENT_SOFT: COLORREF = rgb(227, 240, 253);
-const COLOR_PRESSED: COLORREF = rgb(238, 242, 247);
-const COLOR_TRACK: COLORREF = rgb(230, 234, 240);
-const COLOR_ORANGE: COLORREF = rgb(242, 153, 74);
-const COLOR_RED: COLORREF = rgb(235, 87, 87);
 
 pub const ID_NAV_HOME: usize = 100;
 pub const ID_NAV_SETTINGS: usize = 101;
@@ -128,6 +116,7 @@ pub const ID_BTN_UPDATE: usize = 403;
 pub const ID_BTN_DEFAULTS: usize = 404;
 pub const ID_CHK_HOTKEY: usize = 406;
 pub const ID_BTN_HOTKEYS: usize = 407;
+pub const ID_BTN_THEME: usize = 408;
 
 pub const ID_CHK_NIGHT_ENABLED: usize = 500;
 pub const ID_CMB_NIGHT_KELVIN: usize = 501;
@@ -209,6 +198,7 @@ impl Fonts {
 
 #[derive(Default)]
 pub struct Ui {
+    pub hwnd: HWND,
     pub dpi: u32,
     pub fonts: Fonts,
     pub bg_brush: HBRUSH,
@@ -323,6 +313,7 @@ pub struct Ui {
     pub chk_auto_update: HWND,
     pub chk_hotkey: HWND,
     btn_hotkeys: HWND,
+    btn_theme: HWND,
     lbl_version: HWND,
     btn_update: HWND,
     btn_defaults: HWND,
@@ -392,6 +383,15 @@ pub fn register_classes(hinst: HINSTANCE) {
             ..Default::default()
         };
         let _ = RegisterClassExW(&protect_wc);
+        let picker_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(app_picker::picker_wndproc),
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: w!("DalbearAppPicker"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&picker_wc);
     }
 }
 
@@ -451,7 +451,7 @@ fn create_history_list(parent: HWND, hinst: HINSTANCE, dpi: u32) -> HWND {
 pub fn create(parent: HWND) -> Ui {
     let hinst = current_hinstance();
     let dpi = get_dpi(parent);
-    let bg_brush = unsafe { CreateSolidBrush(COLOR_BG) };
+    let bg_brush = unsafe { CreateSolidBrush(theme::bg()) };
 
     let percent_items: Vec<String> = PERCENT_OPTIONS.iter().map(|v| format!("{v}%")).collect();
     let interval_items: Vec<String> = INTERVAL_OPTIONS.iter().map(|v| format!("{v}분")).collect();
@@ -551,6 +551,7 @@ pub fn create(parent: HWND) -> Ui {
     };
 
     let mut ui = Ui {
+        hwnd: parent,
         dpi,
         fonts: Fonts::create(dpi),
         bg_brush,
@@ -766,6 +767,7 @@ pub fn create(parent: HWND) -> Ui {
         chk_auto_update: make_checkbox(parent, "업데이트 자동 확인", ID_CHK_AUTO_UPDATE, hinst),
         chk_hotkey: make_checkbox(parent, "전역 단축키로 즉시 정리", ID_CHK_HOTKEY, hinst),
         btn_hotkeys: make_button(parent, "단축키 변경", ID_BTN_HOTKEYS, hinst, false),
+        btn_theme: make_button(parent, "테마: 시스템", ID_BTN_THEME, hinst, false),
         lbl_version: make_label(
             parent,
             &format!("버전 v{}", current_version()),
@@ -924,6 +926,7 @@ impl Ui {
             set_font(self.lbl_version, self.fonts.small);
             set_font(self.btn_update, self.fonts.body);
             set_font(self.btn_hotkeys, self.fonts.body);
+            set_font(self.btn_theme, self.fonts.body);
             set_font(self.btn_defaults, self.fonts.body);
             set_font(self.lbl_update_status, self.fonts.small);
         }
@@ -962,6 +965,7 @@ impl Ui {
         set_check(self.chk_autostart, g.run_at_startup);
         set_check(self.chk_auto_update, g.auto_check_updates);
         set_check(self.chk_hotkey, g.hotkey_enabled);
+        self.set_theme_button_label(g.theme);
 
         let n = &cfg.night_color;
         set_check(self.chk_night_enabled, n.enabled);
@@ -1294,6 +1298,26 @@ impl Ui {
         );
     }
 
+    pub fn set_theme_button_label(&self, mode: ThemeMode) {
+        let label = match mode {
+            ThemeMode::System => "테마: 시스템",
+            ThemeMode::Light => "테마: 라이트",
+            ThemeMode::Dark => "테마: 다크",
+        };
+        set_text(self.btn_theme, label);
+    }
+
+    /// Recreate brushes, re-theme child controls and repaint the main window.
+    pub fn set_theme(&mut self, dark: bool) {
+        theme::replace_brush(&mut self.bg_brush);
+        theme::apply_window_theme(self.hwnd, dark);
+        theme::apply_listview_theme(self.history_list);
+        unsafe {
+            let _ = InvalidateRect(Some(self.meter), None, false);
+            let _ = InvalidateRect(Some(self.trend), None, false);
+        }
+    }
+
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         let show_home = page == Page::Home;
@@ -1411,6 +1435,7 @@ impl Ui {
             self.chk_auto_update,
             self.chk_hotkey,
             self.btn_hotkeys,
+            self.btn_theme,
             self.lbl_version,
             self.btn_update,
             self.btn_defaults,
@@ -1605,6 +1630,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     // Group 3 (general).
     place_rect(ui.lbl_tray_click, 24, 304, 112, 16, dpi);
     move_control(ui.cmb_tray_click, 140, 301, 130, combo_h, dpi);
+    place_rect(ui.btn_theme, 276, 301, 100, 24, dpi);
     place_rect(ui.chk_autostart, 24, 323, 352, 18, dpi);
     place_rect(ui.chk_auto_update, 24, 342, 352, 18, dpi);
     place_rect(ui.chk_hotkey, 24, 361, 190, 18, dpi);
@@ -1670,11 +1696,11 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
         };
         let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
         let bg = if selected {
-            COLOR_ACCENT_SOFT
+            theme::accent_soft()
         } else if pressed {
-            COLOR_PRESSED
+            theme::pressed()
         } else {
-            COLOR_BG
+            theme::bg()
         };
         let brush = CreateSolidBrush(bg);
         FillRect(hdc, &dis.rcItem, brush);
@@ -1687,14 +1713,21 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
                 right: dis.rcItem.right - 8,
                 bottom: dis.rcItem.bottom - 1,
             };
-            let accent = CreateSolidBrush(COLOR_ACCENT);
+            let accent = CreateSolidBrush(theme::accent());
             FillRect(hdc, &line, accent);
             let _ = DeleteObject(HGDIOBJ(accent.0));
         }
 
         let old_font = SelectObject(hdc, HGDIOBJ(ui.fonts.nav.0));
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, if selected { COLOR_ACCENT } else { COLOR_MUTED });
+        SetTextColor(
+            hdc,
+            if selected {
+                theme::accent()
+            } else {
+                theme::muted()
+            },
+        );
         let title = match id {
             ID_NAV_HOME => "홈",
             ID_NAV_HISTORY => "기록",

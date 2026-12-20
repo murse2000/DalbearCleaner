@@ -5,6 +5,7 @@ use super::*;
 use crate::app::Shared;
 use crate::clipboard_history::{self, ClipItem, ClipKind, ClipboardHistory};
 use crate::log;
+use crate::theme;
 use crate::util::wide;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -34,9 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateAcceleratorW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_NCCREATE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_NCCREATE, WM_NOTIFY, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -247,6 +248,21 @@ impl ClipboardWindow {
         }
     }
 
+    pub fn set_theme(&mut self, dark: bool) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        theme::replace_brush(&mut self.bg_brush);
+        theme::apply_window_theme(self.hwnd, dark);
+        theme::apply_listview_theme(self.list);
+        unsafe {
+            if !self.img_preview.0.is_null() {
+                let _ = InvalidateRect(Some(self.img_preview), None, true);
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
     pub fn refresh_if_visible(&mut self) {
         if self.hwnd.0.is_null() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
             return;
@@ -263,7 +279,7 @@ impl ClipboardWindow {
             old.delete();
         }
         if self.bg_brush.0.is_null() {
-            self.bg_brush = unsafe { CreateSolidBrush(COLOR_BG) };
+            self.bg_brush = unsafe { CreateSolidBrush(theme::bg()) };
         }
         let hinst = current_hinstance();
         let parent = self.hwnd;
@@ -313,6 +329,8 @@ impl ClipboardWindow {
         self.create_accelerators();
         self.layout();
         self.resize_and_center();
+        theme::apply_listview_theme(self.list);
+        theme::apply_window_theme(self.hwnd, theme::is_dark());
     }
 
     fn apply_fonts(&self) {
@@ -731,7 +749,7 @@ impl ClipboardWindow {
                 };
                 let old_font = SelectObject(hdc, HGDIOBJ(self.fonts.body.0));
                 SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COLOR_TEXT);
+                SetTextColor(hdc, theme::text());
                 DrawTextW(
                     hdc,
                     &mut text,
@@ -1089,11 +1107,11 @@ pub(super) unsafe extern "system" fn clipboard_wndproc(
                 FillRect(hdc, &rc, cw.bg_brush);
                 LRESULT(1)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 SetBkMode(hdc, TRANSPARENT);
-                SetBkColor(hdc, COLOR_BG);
-                SetTextColor(hdc, COLOR_TEXT);
+                SetBkColor(hdc, theme::bg());
+                SetTextColor(hdc, theme::text());
                 LRESULT(cw.bg_brush.0 as isize)
             }
             WM_COMMAND => {

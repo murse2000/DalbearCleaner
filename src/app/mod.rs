@@ -17,11 +17,12 @@ pub use window::run;
 use crate::cleaner::{self, CleanKind};
 use crate::clipboard::{self, ClipboardPayload, ReadOutcome};
 use crate::clipboard_history::{self, ClipboardHistory};
-use crate::config::{self, Config, TrayClickAction};
+use crate::config::{self, Config, ThemeMode, TrayClickAction};
 use crate::history::{self, CleanHistory};
 use crate::log;
 use crate::memory::Sampler;
 use crate::scheduler::{self, CleanAction, SchedulerState};
+use crate::theme;
 use crate::tray::{self, Tray};
 use crate::ui::{self, Page, Ui};
 use crate::updater::{self, AvailableUpdate, UpdateState};
@@ -52,9 +53,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION,
-    WM_ERASEBKGND, WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL, WM_QUERYENDSESSION, WM_SIZE, WM_TIMER,
-    WNDCLASS_STYLES, WNDCLASSEXW,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL, WM_QUERYENDSESSION,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -226,6 +227,8 @@ impl App {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         self.ui.apply_config(&cfg);
+        let dark = theme::resolve(cfg.general.theme);
+        self.apply_theme(dark);
         self.ui.update_update_state(&UpdateState::Idle);
         self.ui.set_tray_hint(cfg.general.tray_click_action);
 
@@ -679,6 +682,7 @@ impl App {
         self.update_clipboard_status();
         self.hotkey_window.refresh_from_config();
         self.protect_window.refresh_from_config();
+        self.apply_theme(theme::resolve(candidate.general.theme));
     }
 
     fn notify_config_save_failure(&mut self, err: &str) {
@@ -902,6 +906,47 @@ impl App {
         self.protect_window.refresh_hotkey_labels();
     }
 
+    fn cycle_theme(&mut self) {
+        let current = self.config_snapshot().general.theme;
+        let next = match current {
+            ThemeMode::System => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        };
+        if self.update_config(|c| c.general.theme = next) {
+            self.apply_current_theme();
+            log::info(match next {
+                ThemeMode::System => "테마 변경: 시스템 설정 따름",
+                ThemeMode::Light => "테마 변경: 라이트",
+                ThemeMode::Dark => "테마 변경: 다크",
+            });
+        }
+    }
+
+    fn apply_current_theme(&mut self) {
+        let mode = self.config_snapshot().general.theme;
+        let dark = theme::resolve(mode);
+        self.apply_theme(dark);
+    }
+
+    fn apply_theme(&mut self, dark: bool) {
+        theme::set_dark(dark);
+        theme::apply_process_mode(dark);
+        self.ui.set_theme(dark);
+        self.clipboard_window.set_theme(dark);
+        self.hotkey_window.set_theme(dark);
+        self.protect_window.set_theme(dark);
+    }
+
+    fn on_setting_change(&mut self) {
+        if self.config_snapshot().general.theme == ThemeMode::System {
+            let dark = theme::resolve(ThemeMode::System);
+            if dark != theme::is_dark() {
+                self.apply_theme(dark);
+            }
+        }
+    }
+
     fn set_clipboard_hotkey_enabled(&mut self, want: bool) {
         let chord = self.config_snapshot().hotkeys.clipboard;
         if want {
@@ -1004,15 +1049,33 @@ impl App {
         }
         let payload = match clipboard::read(self.hwnd) {
             ReadOutcome::Payload(ClipboardPayload::Text(text)) => {
-                if clipboard_history::is_sensitive_text(&text) {
+                let had_sensitive = clipboard_history::is_sensitive_text(&text);
+                if had_sensitive && !cfg.clipboard.mask_sensitive {
                     log::info("민감한 숫자 패턴이 포함된 클립보드 내용은 기록하지 않음");
                     return;
                 }
-                let text = if cfg.clipboard.mask_financial {
-                    clipboard_history::mask_financial_text(&text).unwrap_or(text)
+                let mut text = if had_sensitive {
+                    match clipboard_history::mask_sensitive_text(&text) {
+                        Some(masked) => masked,
+                        None => {
+                            log::warn("민감 정보 마스킹에 실패해 클립보드 내용을 기록하지 않음");
+                            return;
+                        }
+                    }
                 } else {
                     text
                 };
+                if cfg.clipboard.mask_financial
+                    && let Some(masked) = clipboard_history::mask_financial_text(&text)
+                {
+                    text = masked;
+                }
+                if !cfg.clipboard.sensitive_words.is_empty()
+                    && let Some(masked) =
+                        clipboard_history::mask_custom_words(&text, &cfg.clipboard.sensitive_words)
+                {
+                    text = masked;
+                }
                 CapturedPayload::Text(text)
             }
             ReadOutcome::Payload(ClipboardPayload::Files(files)) => CapturedPayload::Files(files),
@@ -1515,6 +1578,11 @@ impl App {
             ui::ID_BTN_HOTKEYS => {
                 if code == BN_CLICKED {
                     self.open_hotkey_window();
+                }
+            }
+            ui::ID_BTN_THEME => {
+                if code == BN_CLICKED {
+                    self.cycle_theme();
                 }
             }
             ui::ID_BTN_CLIPBOARD_PROTECT => {

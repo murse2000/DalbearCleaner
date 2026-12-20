@@ -62,7 +62,7 @@ unsafe fn paint_meter(hwnd: HWND, hdc: HDC) {
         let bmp = CreateCompatibleBitmap(hdc, w, h);
         let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
 
-        let bg_brush = CreateSolidBrush(COLOR_BG);
+        let bg_brush = CreateSolidBrush(crate::theme::bg());
         FillRect(mem, &rc, bg_brush);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
@@ -71,11 +71,11 @@ unsafe fn paint_meter(hwnd: HWND, hdc: HDC) {
         let top = (scale_logical(48, dpi)).min(h - track_h - 1).max(0);
 
         let color = if pct >= 90.0 {
-            COLOR_RED
+            crate::theme::red()
         } else if pct >= 70.0 {
-            COLOR_ORANGE
+            crate::theme::orange()
         } else {
-            COLOR_ACCENT
+            crate::theme::accent()
         };
 
         let old_font = if !font.0.is_null() {
@@ -102,10 +102,10 @@ unsafe fn paint_meter(hwnd: HWND, hdc: HDC) {
             SelectObject(mem, old_font);
         }
 
-        let null_pen = CreatePen(PS_NULL, 0, COLORREF(0));
+        let null_pen = CreatePen(PS_NULL, 0, windows::Win32::Foundation::COLORREF(0));
         let old_pen = SelectObject(mem, HGDIOBJ(null_pen.0));
 
-        let track_brush = CreateSolidBrush(COLOR_TRACK);
+        let track_brush = CreateSolidBrush(crate::theme::track());
         let old_brush = SelectObject(mem, HGDIOBJ(track_brush.0));
         let _ = RoundRect(
             mem,

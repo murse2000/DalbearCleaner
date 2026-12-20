@@ -583,6 +583,152 @@ fn mask_otp_digits(token: &str) -> Option<String> {
     Some(masked)
 }
 
+/// Mask card numbers (keep last 4 digits) and Korean RRNs (keep first 6
+/// digits) instead of dropping the whole item. Returns `None` when nothing
+/// needed masking.
+pub fn mask_sensitive_text(text: &str) -> Option<String> {
+    let mut changed = false;
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let masked = mask_sensitive_line(line);
+        if masked != line {
+            changed = true;
+        }
+        lines.push(masked);
+    }
+    changed.then(|| lines.join("\n"))
+}
+
+fn mask_sensitive_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if !trimmed.is_empty() && (is_card_line(trimmed) || is_rrn_line(trimmed)) {
+        let masked = if is_card_line(trimmed) {
+            mask_digits_keep_tail(trimmed, 4)
+        } else {
+            mask_digits_keep_head(trimmed, 6)
+        };
+        if let Some(start) = line.find(trimmed) {
+            let mut out = String::with_capacity(line.len());
+            out.push_str(&line[..start]);
+            out.push_str(&masked);
+            out.push_str(&line[start + trimmed.len()..]);
+            return out;
+        }
+    }
+    let mut out = String::with_capacity(line.len());
+    for chunk in line.split_inclusive(char::is_whitespace) {
+        let core = chunk.trim_end_matches(char::is_whitespace);
+        let suffix = &chunk[core.len()..];
+        let token = core.trim_matches(|c: char| {
+            matches!(
+                c,
+                '.' | ',' | '(' | ')' | '[' | ']' | ':' | ';' | '"' | '\''
+            )
+        });
+        if !token.is_empty() && (is_card_line(token) || is_rrn_line(token)) {
+            let masked = if is_card_line(token) {
+                mask_digits_keep_tail(token, 4)
+            } else {
+                mask_digits_keep_head(token, 6)
+            };
+            if let Some(start) = core.find(token) {
+                out.push_str(&core[..start]);
+                out.push_str(&masked);
+                out.push_str(&core[start + token.len()..]);
+                out.push_str(suffix);
+                continue;
+            }
+        }
+        out.push_str(chunk);
+    }
+    out
+}
+
+fn mask_digits_keep_tail(token: &str, keep: usize) -> String {
+    let total = token.chars().filter(|c| c.is_ascii_digit()).count();
+    let hide = total.saturating_sub(keep);
+    let mut seen = 0usize;
+    token
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_digit() {
+                seen += 1;
+                if seen <= hide { '*' } else { ch }
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn mask_digits_keep_head(token: &str, keep: usize) -> String {
+    let mut seen = 0usize;
+    token
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_digit() {
+                seen += 1;
+                if seen <= keep { ch } else { '*' }
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Replace case-insensitive (ASCII) occurrences of user-defined words with `*`.
+pub fn mask_custom_words(text: &str, words: &[String]) -> Option<String> {
+    let mut out = text.to_string();
+    let mut changed = false;
+    for word in words {
+        let word = word.trim();
+        if word.is_empty() {
+            continue;
+        }
+        let stars = "*".repeat(word.chars().count());
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let Some((rel_start, rel_end)) = find_ignore_ascii_case(&out[search_from..], word)
+            else {
+                break;
+            };
+            let start = search_from + rel_start;
+            let end = search_from + rel_end;
+            if out[start..end] != stars {
+                out.replace_range(start..end, &stars);
+                changed = true;
+            }
+            search_from = start + stars.len();
+        }
+    }
+    changed.then_some(out)
+}
+
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() || needle_chars.len() > haystack.chars().count() {
+        return None;
+    }
+    for (start, _) in haystack.char_indices() {
+        let mut end = start;
+        let mut ok = true;
+        let mut iter = haystack[start..].chars();
+        for &nc in &needle_chars {
+            match iter.next() {
+                Some(hc) if hc.eq_ignore_ascii_case(&nc) => end += hc.len_utf8(),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
 fn is_card_line(line: &str) -> bool {
     let line = line.trim();
     if line.len() < 13 || line.len() > 32 {
@@ -964,6 +1110,50 @@ mod tests {
         assert!(!is_sensitive_text("https://example.com/1234-5678"));
         assert!(!is_sensitive_text("2026-12-19 회의록"));
         assert!(!is_sensitive_text("hello"));
+    }
+
+    #[test]
+    fn sensitive_text_masking_keeps_card_tail_and_rrn_head() {
+        assert_eq!(
+            mask_sensitive_text("카드 4532-0151-1283-0366 결제"),
+            Some("카드 ****-****-****-0366 결제".to_string())
+        );
+        assert_eq!(
+            mask_sensitive_text("4532 0151 1283 0366"),
+            Some("**** **** **** 0366".to_string())
+        );
+        assert_eq!(
+            mask_sensitive_text("주민번호 900101-1234567 입니다"),
+            Some("주민번호 900101-******* 입니다".to_string())
+        );
+        assert_eq!(
+            mask_sensitive_text("9001011234567"),
+            Some("900101*******".to_string())
+        );
+        // Multi-line text is preserved and unrelated lines are untouched.
+        assert_eq!(
+            mask_sensitive_text("first\n900101-1234567\nlast"),
+            Some("first\n900101-*******\nlast".to_string())
+        );
+        assert_eq!(mask_sensitive_text("hello 1234-5678"), None);
+        assert_eq!(mask_sensitive_text(""), None);
+    }
+
+    #[test]
+    fn custom_words_mask_case_insensitively_and_preserve_length() {
+        let words = vec!["secret".to_string(), "비밀".to_string()];
+        assert_eq!(
+            mask_custom_words("My Secret and SECRET 값", &words),
+            Some("My ****** and ****** 값".to_string())
+        );
+        assert_eq!(
+            mask_custom_words("비밀번호는 비밀", &words),
+            Some("**번호는 **".to_string())
+        );
+        assert_eq!(mask_custom_words("nothing here", &words), None);
+        assert_eq!(mask_custom_words("secret", &[]), None);
+        // Already-masked text is not reported as changed and does not loop.
+        assert_eq!(mask_custom_words("******", &words), None);
     }
 
     #[test]

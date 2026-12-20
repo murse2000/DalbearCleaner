@@ -1,10 +1,12 @@
 //! Settings window for clipboard protection: excluded applications,
-//! financial-number masking and the clipboard pause hotkey toggle.
+//! sensitive/financial number masking, custom masked words and the clipboard
+//! pause hotkey toggle.
 
 use super::*;
 use crate::app::Shared;
 use crate::config::{self, Config};
 use crate::log;
+use crate::theme;
 use crate::util::wide;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -21,19 +23,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_NCCREATE, WS_CAPTION,
-    WS_OVERLAPPED, WS_SYSMENU,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_NCCREATE,
+    WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
 const LOGICAL_W: i32 = 400;
-const LOGICAL_H: i32 = 378;
+const LOGICAL_H: i32 = 486;
 
 const ID_EDIT_EXCLUDED: usize = 841;
 const ID_CHK_MASK: usize = 842;
 const ID_CHK_PAUSE_HOTKEY: usize = 843;
 const ID_BTN_SAVE: usize = 844;
 const ID_BTN_CLOSE: usize = 845;
+const ID_BTN_PICK: usize = 846;
+const ID_CHK_SENSITIVE_MASK: usize = 847;
+const ID_EDIT_WORDS: usize = 848;
 
 fn window_style() -> WINDOW_STYLE {
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0)
@@ -42,6 +47,8 @@ fn window_style() -> WINDOW_STYLE {
 fn pause_hotkey_text(chord_label: &str) -> String {
     format!("전역 단축키로 클립보드 기록 일시 정지 ({chord_label})")
 }
+
+const NOTE_TEXT: &str = "제외 앱 전면 시 기록 안 함. 확장자 생략 시 .exe, 대소문자 무시.\n가려서 저장: 카드 끝4·주민 앞6자리, 계좌·전화 끝4, 인증번호 끝2자리를 *로 가림.\n항상 가릴 단어는 영문 대소문자 무시하고 *로 바꿔 저장합니다.\n비밀번호 관리자 제외 포맷은 항상 기록하지 않습니다.";
 
 pub struct ClipboardProtectWindow {
     shared: Option<Arc<Shared>>,
@@ -53,8 +60,13 @@ pub struct ClipboardProtectWindow {
     lbl_heading: HWND,
     lbl_excluded: HWND,
     edt_excluded: HWND,
+    btn_pick: HWND,
+    lbl_pick_hint: HWND,
+    chk_sensitive_mask: HWND,
     chk_mask: HWND,
     chk_pause_hotkey: HWND,
+    lbl_words: HWND,
+    edt_words: HWND,
     lbl_note: HWND,
     btn_save: HWND,
     btn_close: HWND,
@@ -72,8 +84,13 @@ impl Default for ClipboardProtectWindow {
             lbl_heading: HWND::default(),
             lbl_excluded: HWND::default(),
             edt_excluded: HWND::default(),
+            btn_pick: HWND::default(),
+            lbl_pick_hint: HWND::default(),
+            chk_sensitive_mask: HWND::default(),
             chk_mask: HWND::default(),
             chk_pause_hotkey: HWND::default(),
+            lbl_words: HWND::default(),
+            edt_words: HWND::default(),
             lbl_note: HWND::default(),
             btn_save: HWND::default(),
             btn_close: HWND::default(),
@@ -154,6 +171,17 @@ impl ClipboardProtectWindow {
         }
     }
 
+    pub fn set_theme(&mut self, dark: bool) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        theme::replace_brush(&mut self.bg_brush);
+        theme::apply_window_theme(self.hwnd, dark);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
     pub fn refresh_from_config(&mut self) {
         let Some(cfg) = self.config_snapshot() else {
             return;
@@ -162,6 +190,8 @@ impl ClipboardProtectWindow {
             return;
         }
         set_text(self.edt_excluded, &cfg.clipboard.excluded_apps.join("\r\n"));
+        set_text(self.edt_words, &cfg.clipboard.sensitive_words.join("\r\n"));
+        set_check(self.chk_sensitive_mask, cfg.clipboard.mask_sensitive);
         set_check(self.chk_mask, cfg.clipboard.mask_financial);
         set_check(self.chk_pause_hotkey, cfg.clipboard.pause_hotkey_enabled);
         set_text(
@@ -203,7 +233,7 @@ impl ClipboardProtectWindow {
             old.delete();
         }
         if self.bg_brush.0.is_null() {
-            self.bg_brush = unsafe { CreateSolidBrush(COLOR_BG) };
+            self.bg_brush = unsafe { CreateSolidBrush(theme::bg()) };
         }
         let hinst = current_hinstance();
         let parent = self.hwnd;
@@ -215,6 +245,14 @@ impl ClipboardProtectWindow {
             hinst,
         );
         self.edt_excluded = make_multiline_edit(parent, "", ID_EDIT_EXCLUDED, hinst);
+        self.btn_pick = make_button(parent, "실행 중인 앱에서 추가", ID_BTN_PICK, hinst, false);
+        self.lbl_pick_hint = make_label(parent, "입력란 이탈·저장 시 적용", SS_LEFT, hinst);
+        self.chk_sensitive_mask = make_checkbox(
+            parent,
+            "카드·주민번호도 가려서 저장 (끄면 기록 안 함)",
+            ID_CHK_SENSITIVE_MASK,
+            hinst,
+        );
         self.chk_mask = make_checkbox(
             parent,
             "계좌·전화번호, 인증번호는 가려서 저장",
@@ -227,17 +265,20 @@ impl ClipboardProtectWindow {
             ID_CHK_PAUSE_HOTKEY,
             hinst,
         );
-        self.lbl_note = make_label(
+        self.lbl_words = make_label(
             parent,
-            "제외 앱에서 복사한 내용은 기록되지 않습니다. 확장자 생략 시 .exe, 대소문자 무시.\n가려서 저장: 계좌·전화번호는 끝 4자리, 인증번호는 끝 2자리만 남기고 *로 가립니다.\n카드·주민번호와 비밀번호 관리자 제외 포맷은 항상 기록하지 않습니다.",
+            "항상 가릴 단어 (줄바꿈 또는 쉼표로 구분, 최대 50개)",
             SS_LEFT,
             hinst,
         );
-        self.btn_save = make_button(parent, "제외 앱 저장", ID_BTN_SAVE, hinst, false);
+        self.edt_words = make_multiline_edit(parent, "", ID_EDIT_WORDS, hinst);
+        self.lbl_note = make_label(parent, NOTE_TEXT, SS_LEFT, hinst);
+        self.btn_save = make_button(parent, "저장", ID_BTN_SAVE, hinst, false);
         self.btn_close = make_button(parent, "닫기", ID_BTN_CLOSE, hinst, false);
         self.apply_fonts();
         self.layout();
         self.resize_and_center();
+        theme::apply_window_theme(self.hwnd, theme::is_dark());
     }
 
     fn apply_fonts(&self) {
@@ -245,8 +286,17 @@ impl ClipboardProtectWindow {
             set_font(self.lbl_heading, self.fonts.title);
             set_font(self.lbl_excluded, self.fonts.small);
             set_font(self.edt_excluded, self.fonts.body);
-            set_font(self.chk_mask, self.fonts.body);
-            set_font(self.chk_pause_hotkey, self.fonts.body);
+            set_font(self.btn_pick, self.fonts.body);
+            set_font(self.lbl_pick_hint, self.fonts.small);
+            for chk in [
+                self.chk_sensitive_mask,
+                self.chk_mask,
+                self.chk_pause_hotkey,
+            ] {
+                set_font(chk, self.fonts.body);
+            }
+            set_font(self.lbl_words, self.fonts.small);
+            set_font(self.edt_words, self.fonts.body);
             set_font(self.lbl_note, self.fonts.small);
             set_font(self.btn_save, self.fonts.body);
             set_font(self.btn_close, self.fonts.body);
@@ -256,12 +306,17 @@ impl ClipboardProtectWindow {
     fn layout(&self) {
         place_rect(self.lbl_heading, 16, 14, 368, 20, self.dpi);
         place_rect(self.lbl_excluded, 16, 42, 368, 14, self.dpi);
-        place_rect(self.edt_excluded, 12, 60, 376, 144, self.dpi);
-        place_rect(self.chk_mask, 24, 212, 352, 18, self.dpi);
-        place_rect(self.chk_pause_hotkey, 24, 236, 352, 18, self.dpi);
-        place_rect(self.lbl_note, 24, 260, 352, 70, self.dpi);
-        place_rect(self.btn_save, 190, 340, 120, 26, self.dpi);
-        place_rect(self.btn_close, 318, 340, 58, 26, self.dpi);
+        place_rect(self.edt_excluded, 12, 60, 376, 100, self.dpi);
+        place_rect(self.btn_pick, 24, 166, 160, 24, self.dpi);
+        place_rect(self.lbl_pick_hint, 192, 172, 184, 14, self.dpi);
+        place_rect(self.chk_sensitive_mask, 24, 196, 352, 18, self.dpi);
+        place_rect(self.chk_mask, 24, 218, 352, 18, self.dpi);
+        place_rect(self.chk_pause_hotkey, 24, 240, 352, 18, self.dpi);
+        place_rect(self.lbl_words, 24, 266, 352, 14, self.dpi);
+        place_rect(self.edt_words, 12, 284, 376, 64, self.dpi);
+        place_rect(self.lbl_note, 24, 356, 352, 84, self.dpi);
+        place_rect(self.btn_save, 236, 450, 66, 26, self.dpi);
+        place_rect(self.btn_close, 310, 450, 66, 26, self.dpi);
     }
 
     fn resize_and_center(&self) {
@@ -345,6 +400,95 @@ impl ClipboardProtectWindow {
         log::info(&format!("클립보드 제외 앱 {}개 저장", normalized.len()));
     }
 
+    fn commit_words(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let Some(shared) = self.shared.clone() else {
+            return;
+        };
+        let text = get_text(self.edt_words);
+        let normalized = config::parse_sensitive_words_text(&text);
+        let cfg = shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if cfg.clipboard.sensitive_words == normalized {
+            return;
+        }
+        let mut candidate = cfg;
+        candidate.clipboard.sensitive_words = normalized.clone();
+        if let Err(err) = config::save(&candidate) {
+            self.show_error(
+                "설정 저장 실패",
+                &format!("가릴 단어 목록을 저장하지 못했습니다.\n{err}"),
+            );
+            self.refresh_from_config();
+            return;
+        }
+        *shared.config.lock().unwrap_or_else(|e| e.into_inner()) = candidate;
+        set_text(self.edt_words, &normalized.join("\r\n"));
+        log::info(&format!("항상 가릴 단어 {}개 저장", normalized.len()));
+    }
+
+    fn add_excluded_app(&mut self, name: &str) {
+        let Some(shared) = self.shared.clone() else {
+            return;
+        };
+        let normalized = config::normalize_excluded_apps(&[name.to_string()]);
+        let Some(name) = normalized.first().cloned() else {
+            return;
+        };
+        let cfg = shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut list = cfg.clipboard.excluded_apps.clone();
+        if !list.contains(&name) {
+            list.push(name);
+        }
+        let list = config::normalize_excluded_apps(&list);
+        let mut candidate = cfg;
+        candidate.clipboard.excluded_apps = list.clone();
+        if let Err(err) = config::save(&candidate) {
+            self.show_error(
+                "설정 저장 실패",
+                &format!("제외 앱 목록을 저장하지 못했습니다.\n{err}"),
+            );
+            return;
+        }
+        *shared.config.lock().unwrap_or_else(|e| e.into_inner()) = candidate;
+        set_text(self.edt_excluded, &list.join("\r\n"));
+        log::info(&format!("클립보드 제외 앱 {}개 저장", list.len()));
+    }
+
+    fn set_mask_sensitive(&mut self, want: bool) {
+        let Some(shared) = self.shared.clone() else {
+            return;
+        };
+        let cfg = shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if cfg.clipboard.mask_sensitive == want {
+            return;
+        }
+        let mut candidate = cfg;
+        candidate.clipboard.mask_sensitive = want;
+        if let Err(err) = config::save(&candidate) {
+            set_check(self.chk_sensitive_mask, !want);
+            self.show_error(
+                "설정 저장 실패",
+                &format!("설정을 저장하지 못했습니다.\n{err}"),
+            );
+            return;
+        }
+        *shared.config.lock().unwrap_or_else(|e| e.into_inner()) = candidate;
+    }
+
     fn set_mask_financial(&mut self, want: bool) {
         let Some(shared) = self.shared.clone() else {
             return;
@@ -418,11 +562,29 @@ impl ClipboardProtectWindow {
         });
     }
 
+    fn commit_all(&mut self) {
+        self.commit_excluded_apps();
+        self.commit_words();
+    }
+
     fn on_command(&mut self, wparam: WPARAM) {
         let id = wparam.0 & 0xFFFF;
         let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
         match id {
             ID_EDIT_EXCLUDED if code == EN_KILLFOCUS => self.commit_excluded_apps(),
+            ID_EDIT_WORDS if code == EN_KILLFOCUS => self.commit_words(),
+            ID_BTN_PICK if code == BN_CLICKED => {
+                if let Some(name) = super::app_picker::pick_running_app(self.hwnd) {
+                    self.add_excluded_app(&name);
+                }
+                unsafe {
+                    let _ = SetFocus(Some(self.edt_excluded));
+                }
+            }
+            ID_CHK_SENSITIVE_MASK if code == BN_CLICKED => {
+                let want = is_checked(self.chk_sensitive_mask);
+                self.set_mask_sensitive(want);
+            }
             ID_CHK_MASK if code == BN_CLICKED => {
                 let want = is_checked(self.chk_mask);
                 self.set_mask_financial(want);
@@ -431,9 +593,9 @@ impl ClipboardProtectWindow {
                 let want = is_checked(self.chk_pause_hotkey);
                 self.set_pause_hotkey_enabled(want);
             }
-            ID_BTN_SAVE if code == BN_CLICKED => self.commit_excluded_apps(),
+            ID_BTN_SAVE if code == BN_CLICKED => self.commit_all(),
             ID_BTN_CLOSE if code == BN_CLICKED => {
-                self.commit_excluded_apps();
+                self.commit_all();
                 self.hide_window();
             }
             _ => {}
@@ -484,7 +646,7 @@ pub(super) unsafe extern "system" fn protect_wndproc(
                 LRESULT(0)
             }
             WM_CLOSE => {
-                pw.commit_excluded_apps();
+                pw.commit_all();
                 pw.hide_window();
                 LRESULT(0)
             }
@@ -514,11 +676,11 @@ pub(super) unsafe extern "system" fn protect_wndproc(
                 FillRect(hdc, &rc, pw.bg_brush);
                 LRESULT(1)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 SetBkMode(hdc, TRANSPARENT);
-                SetBkColor(hdc, COLOR_BG);
-                SetTextColor(hdc, COLOR_TEXT);
+                SetBkColor(hdc, theme::bg());
+                SetTextColor(hdc, theme::text());
                 LRESULT(pw.bg_brush.0 as isize)
             }
             WM_COMMAND => {

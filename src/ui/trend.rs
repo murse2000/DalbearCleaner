@@ -1,7 +1,7 @@
 //! Home memory usage trend graph child window.
 
 use super::meter::parent_app;
-use super::{COLOR_ACCENT, COLOR_BG, COLOR_MUTED, COLOR_TRACK, scale_logical};
+use super::scale_logical;
 use crate::trend::TREND_SAMPLES;
 use crate::util::format_percent;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -117,7 +117,7 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
         let bmp = CreateCompatibleBitmap(hdc, w, h);
         let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
 
-        let bg_brush = CreateSolidBrush(COLOR_BG);
+        let bg_brush = CreateSolidBrush(crate::theme::bg());
         FillRect(mem, &rc, bg_brush);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
@@ -130,7 +130,7 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
 
         let (left, top, right, bottom) = trend_plot_bounds(w, h, dpi);
         if right > left && bottom > top {
-            SetTextColor(mem, COLOR_MUTED);
+            SetTextColor(mem, crate::theme::muted());
             draw_label(
                 mem,
                 "최근 60초 실제 메모리 사용률 (%)",
@@ -143,7 +143,7 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             if let Some(last) = samples.last() {
-                SetTextColor(mem, COLOR_ACCENT);
+                SetTextColor(mem, crate::theme::accent());
                 let latest = format!("현재 {}", format_percent(f64::from(*last)));
                 draw_label(
                     mem,
@@ -156,10 +156,14 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
                     },
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-                SetTextColor(mem, COLOR_MUTED);
+                SetTextColor(mem, crate::theme::muted());
             }
 
-            let grid_pen = CreatePen(PS_SOLID, scale_logical(1, dpi).max(1), COLOR_TRACK);
+            let grid_pen = CreatePen(
+                PS_SOLID,
+                scale_logical(1, dpi).max(1),
+                crate::theme::track(),
+            );
             let old_pen = SelectObject(mem, HGDIOBJ(grid_pen.0));
             for step in 0..=4 {
                 let y = bottom - ((bottom - top) as f64 * step as f64 / 4.0).round() as i32;
@@ -227,7 +231,11 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
 
             let points = trend_points(&samples, left, top, right, bottom);
             if points.len() >= 2 {
-                let pen = CreatePen(PS_SOLID, scale_logical(2, dpi).max(1), COLOR_ACCENT);
+                let pen = CreatePen(
+                    PS_SOLID,
+                    scale_logical(2, dpi).max(1),
+                    crate::theme::accent(),
+                );
                 let old_pen = SelectObject(mem, HGDIOBJ(pen.0));
                 let _ = MoveToEx(mem, points[0].0, points[0].1, None);
                 for &(x, y) in &points[1..] {
@@ -244,7 +252,7 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
                     right: x + dot + 1,
                     bottom: y + dot + 1,
                 };
-                let brush = CreateSolidBrush(COLOR_ACCENT);
+                let brush = CreateSolidBrush(crate::theme::accent());
                 FillRect(mem, &dot_rc, brush);
                 let _ = DeleteObject(HGDIOBJ(brush.0));
             }

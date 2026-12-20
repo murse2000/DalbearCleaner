@@ -18,6 +18,17 @@ pub const KEEP_AWAKE_DURATION_OPTIONS: [u32; 4] = [0, 30, 60, 120];
 pub const CLIPBOARD_RETENTION_OPTIONS: [u32; 4] = [7, 30, 90, 0];
 pub const CLIPBOARD_MAX_ITEMS_OPTIONS: [u32; 5] = [200, 500, 1000, 3000, 10000];
 pub const MAX_EXCLUDED_APPS: usize = 50;
+pub const MAX_SENSITIVE_WORDS: usize = 50;
+pub const MAX_SENSITIVE_WORD_CHARS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -121,6 +132,7 @@ pub struct GeneralConfig {
     pub auto_check_updates: bool,
     pub hotkey_enabled: bool,
     pub tray_click_action: TrayClickAction,
+    pub theme: ThemeMode,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +143,7 @@ struct GeneralConfigRaw {
     auto_check_updates: bool,
     hotkey_enabled: bool,
     tray_click_action: Option<TrayClickAction>,
+    theme: Option<ThemeMode>,
 }
 
 impl Default for GeneralConfigRaw {
@@ -141,6 +154,7 @@ impl Default for GeneralConfigRaw {
             auto_check_updates: true,
             hotkey_enabled: false,
             tray_click_action: None,
+            theme: None,
         }
     }
 }
@@ -159,6 +173,7 @@ impl From<GeneralConfigRaw> for GeneralConfig {
             auto_check_updates: raw.auto_check_updates,
             hotkey_enabled: raw.hotkey_enabled,
             tray_click_action,
+            theme: raw.theme.unwrap_or_default(),
         }
     }
 }
@@ -170,6 +185,7 @@ impl Default for GeneralConfig {
             auto_check_updates: true,
             hotkey_enabled: false,
             tray_click_action: TrayClickAction::Clean,
+            theme: ThemeMode::System,
         }
     }
 }
@@ -245,7 +261,9 @@ pub struct ClipboardConfig {
     pub open_hotkey_enabled: bool,
     pub pause_hotkey_enabled: bool,
     pub mask_financial: bool,
+    pub mask_sensitive: bool,
     pub excluded_apps: Vec<String>,
+    pub sensitive_words: Vec<String>,
 }
 
 impl Default for ClipboardConfig {
@@ -257,9 +275,45 @@ impl Default for ClipboardConfig {
             open_hotkey_enabled: false,
             pause_hotkey_enabled: false,
             mask_financial: false,
+            mask_sensitive: false,
             excluded_apps: Vec::new(),
+            sensitive_words: Vec::new(),
         }
     }
+}
+
+/// Normalize custom always-masked words: split on lines/commas/semicolons,
+/// trim, cap length/count and de-duplicate case-insensitively.
+pub fn normalize_sensitive_words(words: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in words {
+        for line in raw.lines() {
+            for part in line.split([',', ';']) {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let word: String = trimmed.chars().take(MAX_SENSITIVE_WORD_CHARS).collect();
+                let word = word.trim().to_string();
+                if word.is_empty()
+                    || out
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&word))
+                {
+                    continue;
+                }
+                out.push(word);
+                if out.len() >= MAX_SENSITIVE_WORDS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_sensitive_words_text(text: &str) -> Vec<String> {
+    normalize_sensitive_words(&[text.to_string()])
 }
 
 /// Normalize process names: lowercase base name, `.exe` when no extension,
@@ -441,6 +495,7 @@ impl Config {
         self.clipboard.max_items =
             snap(self.clipboard.max_items, &CLIPBOARD_MAX_ITEMS_OPTIONS, 1000);
         self.clipboard.excluded_apps = normalize_excluded_apps(&self.clipboard.excluded_apps);
+        self.clipboard.sensitive_words = normalize_sensitive_words(&self.clipboard.sensitive_words);
         let h = &mut self.hotkeys;
         if !h.clean.is_valid() {
             h.clean = DEFAULT_CLEAN_HOTKEY;
@@ -855,6 +910,24 @@ mod tests {
     }
 
     #[test]
+    fn theme_mode_defaults_roundtrips_and_migrates() {
+        let c = Config::default();
+        assert_eq!(c.general.theme, ThemeMode::System);
+        let partial: Config =
+            serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
+        assert_eq!(partial.general.theme, ThemeMode::System);
+        let dark: Config = serde_json::from_str(r#"{"general":{"theme":"dark"}}"#).unwrap();
+        assert_eq!(dark.general.theme, ThemeMode::Dark);
+        let light: Config = serde_json::from_str(r#"{"general":{"theme":"light"}}"#).unwrap();
+        assert_eq!(light.general.theme, ThemeMode::Light);
+        let mut custom = Config::default();
+        custom.general.theme = ThemeMode::Dark;
+        let text = serde_json::to_string(&custom).unwrap();
+        assert!(text.contains("\"theme\":\"dark\""));
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), custom);
+    }
+
+    #[test]
     fn excluded_apps_normalize_and_parse() {
         let apps = normalize_excluded_apps(&[
             "C:\\Program Files\\Bank\\BankApp.EXE".to_string(),
@@ -889,6 +962,40 @@ mod tests {
         let partial: Config = serde_json::from_str(r#"{"clipboard":{"enabled":true}}"#).unwrap();
         assert!(partial.clipboard.excluded_apps.is_empty());
         assert!(!partial.clipboard.mask_financial);
+    }
+
+    #[test]
+    fn sensitive_words_normalize_and_parse() {
+        let words = normalize_sensitive_words(&[
+            "비밀, Secret\nsecret;  프로젝트X ".to_string(),
+            " ".to_string(),
+        ]);
+        assert_eq!(
+            words,
+            vec![
+                "비밀".to_string(),
+                "Secret".to_string(),
+                "프로젝트X".to_string()
+            ]
+        );
+        let long = "가".repeat(90);
+        let normalized = normalize_sensitive_words(&[long]);
+        assert_eq!(normalized[0].chars().count(), MAX_SENSITIVE_WORD_CHARS);
+        let many: Vec<String> = (0..80).map(|i| format!("word{i}")).collect();
+        assert_eq!(normalize_sensitive_words(&many).len(), MAX_SENSITIVE_WORDS);
+        assert_eq!(
+            parse_sensitive_words_text("alpha\r\nbeta,alpha"),
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+
+        let mut c = Config::default();
+        assert!(!c.clipboard.mask_sensitive);
+        c.clipboard.mask_sensitive = true;
+        c.clipboard.sensitive_words = vec!["  secret ".to_string(), "SECRET".to_string()];
+        c.normalize();
+        assert_eq!(c.clipboard.sensitive_words, vec!["secret".to_string()]);
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
     }
 
     #[test]

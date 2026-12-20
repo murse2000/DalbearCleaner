@@ -8,6 +8,7 @@ use crate::config::{
     DEFAULT_NIGHT_PAUSE_HOTKEY, HotkeyChord,
 };
 use crate::log;
+use crate::theme;
 use crate::util::wide;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -26,8 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, MessageBoxW, PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KEYUP, WM_NCCREATE, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_NCCREATE, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CAPTION,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
@@ -193,6 +195,17 @@ impl HotkeyWindow {
         }
     }
 
+    pub fn set_theme(&mut self, dark: bool) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        theme::replace_brush(&mut self.bg_brush);
+        theme::apply_window_theme(self.hwnd, dark);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
     /// Refresh button labels after settings are restored from the main window.
     pub fn refresh_from_config(&mut self) {
         if self.hwnd.0.is_null() {
@@ -226,7 +239,7 @@ impl HotkeyWindow {
             old.delete();
         }
         if self.bg_brush.0.is_null() {
-            self.bg_brush = unsafe { CreateSolidBrush(COLOR_BG) };
+            self.bg_brush = unsafe { CreateSolidBrush(theme::bg()) };
         }
         let hinst = current_hinstance();
         let parent = self.hwnd;
@@ -279,6 +292,7 @@ impl HotkeyWindow {
         self.apply_fonts();
         self.layout();
         self.resize_and_center();
+        theme::apply_window_theme(self.hwnd, theme::is_dark());
     }
 
     fn apply_fonts(&self) {
@@ -759,11 +773,11 @@ pub(super) unsafe extern "system" fn hotkey_wndproc(
                 FillRect(hdc, &rc, hw.bg_brush);
                 LRESULT(1)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 SetBkMode(hdc, TRANSPARENT);
-                SetBkColor(hdc, COLOR_BG);
-                SetTextColor(hdc, COLOR_TEXT);
+                SetBkColor(hdc, theme::bg());
+                SetTextColor(hdc, theme::text());
                 LRESULT(hw.bg_brush.0 as isize)
             }
             WM_COMMAND => {

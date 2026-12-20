@@ -131,11 +131,11 @@ unsafe extern "system" fn main_wndproc(
                 FillRect(hdc, &rc, app.ui.bg_brush);
                 LRESULT(1)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 SetBkMode(hdc, TRANSPARENT);
-                SetBkColor(hdc, ui::COLOR_BG);
-                SetTextColor(hdc, ui::COLOR_TEXT);
+                SetBkColor(hdc, theme::bg());
+                SetTextColor(hdc, theme::text());
                 LRESULT(app.ui.bg_brush.0 as isize)
             }
             WM_DRAWITEM => {
@@ -226,6 +226,10 @@ unsafe extern "system" fn main_wndproc(
                 app.on_clipboard_save_failed();
                 LRESULT(0)
             }
+            WM_SETTINGCHANGE => {
+                app.on_setting_change();
+                LRESULT(0)
+            }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
@@ -258,6 +262,9 @@ unsafe extern "system" fn main_wndproc(
 }
 
 pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i32 {
+    let dark = crate::theme::resolve(config.general.theme);
+    crate::theme::set_dark(dark);
+    crate::theme::apply_process_mode(dark);
     let hinst = unsafe {
         GetModuleHandleW(None)
             .map(|m| HINSTANCE(m.0))

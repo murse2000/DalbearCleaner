@@ -13,6 +13,7 @@ pub mod memory;
 pub mod night_color;
 pub mod save_worker;
 pub mod scheduler;
+pub mod theme;
 pub mod tray;
 pub mod trend;
 pub mod ui;
