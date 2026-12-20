@@ -39,6 +39,10 @@ jobs:
           Get-Content "DalbearCleaner.exe.sha256"
           Get-Item "DalbearCleaner.exe" | Select-Object Name, Length
 
+      - name: Generate release notes
+        shell: pwsh
+        run: ./tools/release-notes.ps1 -Tag "${{ github.ref_name }}" -OutFile release-notes.md
+
       - name: Create GitHub Release
         shell: pwsh
         env:
@@ -49,4 +53,4 @@ jobs:
             "DalbearCleaner.exe" `
             "DalbearCleaner.exe.sha256" `
             --title "DalbearCleaner $tag" `
-            --generate-notes
+            --notes-file release-notes.md

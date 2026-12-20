@@ -597,11 +597,13 @@ impl ClipboardWindow {
                 if total == 0 {
                     set_text(
                         self.lbl_preview,
-                        "기록이 없습니다. 텍스트나 파일을 복사하면 자동으로 기록됩니다.",
+                        "기록이 없습니다. 텍스트·파일·이미지를 복사하면 자동으로 기록됩니다.",
                     );
                 } else {
                     set_text(self.lbl_preview, "검색 결과가 없습니다.");
                 }
+                show_control(self.img_preview, false);
+                show_control(self.lbl_preview, true);
                 set_text(self.btn_pin, "고정");
             }
         }

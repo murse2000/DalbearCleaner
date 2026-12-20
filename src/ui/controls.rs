@@ -2,6 +2,8 @@
 
 use super::*;
 
+use windows::Win32::UI::WindowsAndMessaging::{ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN};
+
 pub(super) fn current_hinstance() -> HINSTANCE {
     unsafe {
         GetModuleHandleW(None)
@@ -94,6 +96,16 @@ pub(super) fn make_button(
 pub(super) fn make_edit(parent: HWND, text: &str, id: usize, hinst: HINSTANCE) -> HWND {
     let style =
         WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+    unsafe { create_control(parent, w!("EDIT"), text, style, id, hinst) }
+}
+
+pub(super) fn make_multiline_edit(parent: HWND, text: &str, id: usize, hinst: HINSTANCE) -> HWND {
+    let style = WS_CHILD
+        | WS_VISIBLE
+        | WS_BORDER
+        | WS_VSCROLL
+        | WS_TABSTOP
+        | WINDOW_STYLE(ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32);
     unsafe { create_control(parent, w!("EDIT"), text, style, id, hinst) }
 }
 

@@ -3,7 +3,7 @@
 use crate::clipboard_history::{ClipKind, MAX_FILES, MAX_ITEM_CHARS};
 use std::mem::size_of;
 use std::time::Duration;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -12,13 +12,18 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY, VK_CONTROL, VK_V,
 };
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
-use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-use windows::core::{BOOL, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+};
+use windows::core::{BOOL, PWSTR, w};
 
 const OPEN_ATTEMPTS: u32 = 8;
 const OPEN_RETRY_MS: u64 = 8;
@@ -377,6 +382,57 @@ pub fn focus_and_paste(target: HWND) -> Result<(), String> {
     send_ctrl_v()
 }
 
+pub fn process_name_from_path(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase()
+}
+
+pub fn excluded_match(excluded: &[String], process_name: &str) -> bool {
+    excluded
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case(process_name))
+}
+
+/// Lowercase executable name of the current foreground window process.
+pub fn foreground_process_name() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        result.ok()?;
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(process_name_from_path(&path))
+    }
+}
+
+/// True when the foreground process is in the user's excluded-app list.
+pub fn is_excluded_process(excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    foreground_process_name()
+        .map(|name| excluded_match(excluded, &name))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +443,18 @@ mod tests {
         assert_eq!(hdrop_format(), 15);
         assert_eq!(dib_format(), 8);
         assert_eq!(dibv5_format(), 17);
+    }
+
+    #[test]
+    fn process_names_match_excluded_list() {
+        assert_eq!(
+            process_name_from_path(r"C:\Program Files\Bank\BankApp.EXE"),
+            "bankapp.exe"
+        );
+        let excluded = vec!["bankapp.exe".to_string(), "chrome.exe".to_string()];
+        assert!(excluded_match(&excluded, "bankapp.exe"));
+        assert!(excluded_match(&excluded, "BANKAPP.EXE"));
+        assert!(!excluded_match(&excluded, "notepad.exe"));
+        assert!(!excluded_match(&[], "bankapp.exe"));
     }
 }

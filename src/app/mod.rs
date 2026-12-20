@@ -147,6 +147,7 @@ pub struct App {
     keep_awake_auto_retry_at: Option<Instant>,
     clipboard_window: ui::ClipboardWindow,
     hotkey_window: ui::HotkeyWindow,
+    protect_window: ui::ClipboardProtectWindow,
     clipboard_save_error_at: Option<Instant>,
 }
 
@@ -185,6 +186,7 @@ impl App {
             keep_awake_auto_retry_at: None,
             clipboard_window: ui::ClipboardWindow::default(),
             hotkey_window: ui::HotkeyWindow::default(),
+            protect_window: ui::ClipboardProtectWindow::default(),
             clipboard_save_error_at: None,
         }
     }
@@ -216,6 +218,7 @@ impl App {
         self.ui = ui::create(self.hwnd);
         self.clipboard_window.init(self.shared.clone(), self.hwnd);
         self.hotkey_window.init(self.shared.clone(), self.hwnd);
+        self.protect_window.init(self.shared.clone(), self.hwnd);
         let cfg = self
             .shared
             .config
@@ -675,6 +678,7 @@ impl App {
         self.sync_keep_awake(&candidate, true);
         self.update_clipboard_status();
         self.hotkey_window.refresh_from_config();
+        self.protect_window.refresh_from_config();
     }
 
     fn notify_config_save_failure(&mut self, err: &str) {
@@ -886,11 +890,16 @@ impl App {
         self.hotkey_window.open();
     }
 
+    pub fn open_protect_window(&mut self) {
+        self.protect_window.open();
+    }
+
     fn on_hotkey_sync(&mut self) {
         let cfg = self.config_snapshot();
         self.ui.set_clipboard_note(&cfg.hotkeys.clipboard.label());
         self.ui
             .set_night_pause_hotkey_text(&cfg.hotkeys.night_pause.label());
+        self.protect_window.refresh_hotkey_labels();
     }
 
     fn set_clipboard_hotkey_enabled(&mut self, want: bool) {
@@ -984,6 +993,10 @@ impl App {
             }
             self.shared.clipboard_ignore_seq.store(0, Ordering::SeqCst);
         }
+        if clipboard::is_excluded_process(&cfg.clipboard.excluded_apps) {
+            log::info("제외 앱에서 복사한 내용은 기록하지 않음");
+            return;
+        }
         enum CapturedPayload {
             Text(String),
             Files(Vec<String>),
@@ -995,6 +1008,11 @@ impl App {
                     log::info("민감한 숫자 패턴이 포함된 클립보드 내용은 기록하지 않음");
                     return;
                 }
+                let text = if cfg.clipboard.mask_financial {
+                    clipboard_history::mask_financial_text(&text).unwrap_or(text)
+                } else {
+                    text
+                };
                 CapturedPayload::Text(text)
             }
             ReadOutcome::Payload(ClipboardPayload::Files(files)) => CapturedPayload::Files(files),
@@ -1497,6 +1515,11 @@ impl App {
             ui::ID_BTN_HOTKEYS => {
                 if code == BN_CLICKED {
                     self.open_hotkey_window();
+                }
+            }
+            ui::ID_BTN_CLIPBOARD_PROTECT => {
+                if code == BN_CLICKED {
+                    self.open_protect_window();
                 }
             }
             ui::ID_BTN_DEFAULTS if code == BN_CLICKED => {

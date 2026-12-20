@@ -1,5 +1,6 @@
 //! Win32 UI: controls, layout, pages and GDI drawing.
 
+mod clipboard_protect;
 mod clipboard_window;
 mod controls;
 mod format;
@@ -7,6 +8,7 @@ mod hotkey_window;
 mod meter;
 mod trend;
 
+pub use clipboard_protect::ClipboardProtectWindow;
 pub use clipboard_window::ClipboardWindow;
 pub use hotkey_window::HotkeyWindow;
 
@@ -16,7 +18,7 @@ pub use controls::{
 };
 use controls::{
     current_hinstance, get_text, make_button, make_checkbox, make_combo, make_edit, make_font,
-    make_group, make_label, move_control, place_rect, set_font, show_control,
+    make_group, make_label, make_multiline_edit, move_control, place_rect, set_font, show_control,
 };
 pub use format::*;
 use meter::meter_wndproc;
@@ -150,6 +152,7 @@ pub const ID_BTN_CLIPBOARD_OPEN: usize = 702;
 pub const ID_CMB_CLIPBOARD_RETENTION: usize = 703;
 pub const ID_CMB_CLIPBOARD_MAX: usize = 704;
 pub const ID_CHK_CLIPBOARD_HOTKEY: usize = 705;
+pub const ID_BTN_CLIPBOARD_PROTECT: usize = 706;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -272,6 +275,7 @@ pub struct Ui {
     grp_clipboard: HWND,
     pub chk_clipboard: HWND,
     pub btn_clipboard_open: HWND,
+    pub btn_clipboard_protect: HWND,
     pub chk_clipboard_pause: HWND,
     pub chk_clipboard_hotkey: HWND,
     lbl_clipboard_retention: HWND,
@@ -379,6 +383,15 @@ pub fn register_classes(hinst: HINSTANCE) {
             ..Default::default()
         };
         let _ = RegisterClassExW(&hotkeys_wc);
+        let protect_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(clipboard_protect::protect_wndproc),
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: w!("DalbearClipProtect"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&protect_wc);
     }
 }
 
@@ -665,7 +678,7 @@ pub fn create(parent: HWND) -> Ui {
         ),
         lbl_keep_note: make_label(
             parent,
-            "절전 방지 중에는 시스템이 절전 모드로 들어가지 않습니다.\n화면 꺼짐 방지 옵션을 켜면 화면도 켜진 상태로 유지됩니다.\n트레이 메뉴에서도 빠르게 켜고 끌 수 있습니다.",
+            "절전 방지 중에는 시스템이 절전 모드로 들어가지 않습니다.\n화면 꺼짐 방지 옵션을 켜면 화면도 켜진 상태로 유지됩니다.",
             SS_LEFT,
             hinst,
         ),
@@ -674,6 +687,13 @@ pub fn create(parent: HWND) -> Ui {
         grp_clipboard: make_group(parent, "클립보드 히스토리", hinst),
         chk_clipboard: make_checkbox(parent, "클립보드 히스토리 사용", ID_CHK_CLIPBOARD, hinst),
         btn_clipboard_open: make_button(parent, "기록 열기", ID_BTN_CLIPBOARD_OPEN, hinst, false),
+        btn_clipboard_protect: make_button(
+            parent,
+            "보호 설정",
+            ID_BTN_CLIPBOARD_PROTECT,
+            hinst,
+            false,
+        ),
         chk_clipboard_pause: make_checkbox(parent, "기록 일시 정지", ID_CHK_CLIPBOARD_PAUSE, hinst),
         chk_clipboard_hotkey: make_checkbox(
             parent,
@@ -852,6 +872,7 @@ impl Ui {
                 set_font(label, self.fonts.body);
             }
             set_font(self.btn_clipboard_open, self.fonts.body);
+            set_font(self.btn_clipboard_protect, self.fonts.body);
             set_font(self.lbl_clipboard_note, self.fonts.small);
 
             for group in [self.grp_auto, self.grp_targets, self.grp_general] {
@@ -1344,6 +1365,7 @@ impl Ui {
             self.grp_clipboard,
             self.chk_clipboard,
             self.btn_clipboard_open,
+            self.btn_clipboard_protect,
             self.chk_clipboard_pause,
             self.chk_clipboard_hotkey,
             self.lbl_clipboard_retention,
@@ -1497,24 +1519,25 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
 
     // Tools page.
     place_rect(ui.tools_heading, 16, 34, 368, 20, dpi);
-    place_rect(ui.grp_keep_awake, 12, 58, 376, 186, dpi);
-    place_rect(ui.chk_keep_awake, 24, 76, 352, 18, dpi);
-    place_rect(ui.chk_keep_display, 24, 98, 352, 18, dpi);
-    place_rect(ui.lbl_keep_duration, 24, 124, 64, 16, dpi);
-    move_control(ui.cmb_keep_duration, 94, 121, 110, combo_h, dpi);
-    place_rect(ui.chk_keep_battery, 24, 146, 352, 18, dpi);
-    place_rect(ui.lbl_keep_note, 24, 170, 352, 44, dpi);
-    place_rect(ui.lbl_keep_status, 24, 218, 352, 18, dpi);
+    place_rect(ui.grp_keep_awake, 12, 58, 376, 164, dpi);
+    place_rect(ui.chk_keep_awake, 24, 74, 352, 18, dpi);
+    place_rect(ui.chk_keep_display, 24, 96, 352, 18, dpi);
+    place_rect(ui.lbl_keep_duration, 24, 120, 64, 16, dpi);
+    move_control(ui.cmb_keep_duration, 94, 117, 110, combo_h, dpi);
+    place_rect(ui.chk_keep_battery, 24, 140, 352, 18, dpi);
+    place_rect(ui.lbl_keep_note, 24, 162, 352, 28, dpi);
+    place_rect(ui.lbl_keep_status, 24, 194, 352, 18, dpi);
 
-    place_rect(ui.grp_clipboard, 12, 252, 376, 190, dpi);
-    place_rect(ui.chk_clipboard, 24, 270, 352, 18, dpi);
-    place_rect(ui.btn_clipboard_open, 24, 294, 110, 26, dpi);
-    place_rect(ui.chk_clipboard_pause, 144, 298, 92, 18, dpi);
-    place_rect(ui.chk_clipboard_hotkey, 242, 298, 142, 18, dpi);
-    place_rect(ui.lbl_clipboard_retention, 24, 332, 64, 16, dpi);
-    move_control(ui.cmb_clipboard_retention, 94, 329, 96, combo_h, dpi);
-    place_rect(ui.lbl_clipboard_max, 206, 332, 64, 16, dpi);
-    move_control(ui.cmb_clipboard_max, 276, 329, 102, combo_h, dpi);
+    place_rect(ui.grp_clipboard, 12, 228, 376, 214, dpi);
+    place_rect(ui.chk_clipboard, 24, 246, 352, 18, dpi);
+    place_rect(ui.btn_clipboard_open, 24, 268, 110, 26, dpi);
+    place_rect(ui.chk_clipboard_pause, 144, 272, 92, 18, dpi);
+    place_rect(ui.chk_clipboard_hotkey, 242, 272, 142, 18, dpi);
+    place_rect(ui.lbl_clipboard_retention, 24, 306, 64, 16, dpi);
+    move_control(ui.cmb_clipboard_retention, 94, 303, 96, combo_h, dpi);
+    place_rect(ui.lbl_clipboard_max, 206, 306, 64, 16, dpi);
+    move_control(ui.cmb_clipboard_max, 276, 303, 102, combo_h, dpi);
+    place_rect(ui.btn_clipboard_protect, 24, 330, 110, 24, dpi);
     place_rect(ui.lbl_clipboard_note, 24, 356, 352, 56, dpi);
     place_rect(ui.lbl_clipboard_status, 24, 416, 352, 18, dpi);
 
@@ -1603,7 +1626,7 @@ fn night_pause_hotkey_text(chord_label: &str) -> String {
 
 fn clipboard_note_text(chord_label: &str) -> String {
     format!(
-        "텍스트·링크(URL)·파일 목록을 자동 기록합니다. 비밀번호 관리자·카드/주민번호는 저장하지 않으며 이미지는 제외됩니다.\n기록 창에서 Enter로 바로 붙여넣기, Ctrl+1~9로 빠른 붙여넣기. 전역 단축키는 {chord_label}입니다."
+        "텍스트·링크(URL)·파일·이미지를 자동 기록합니다. 비밀번호 관리자·카드/주민번호는 저장하지 않습니다.\n기록 창에서 Enter로 바로 붙여넣기, Ctrl+1~9로 빠른 붙여넣기. 전역 단축키는 {chord_label}입니다."
     )
 }
 

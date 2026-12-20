@@ -17,6 +17,7 @@ pub const NIGHT_HOUR_OPTIONS: [u32; 24] = [
 pub const KEEP_AWAKE_DURATION_OPTIONS: [u32; 4] = [0, 30, 60, 120];
 pub const CLIPBOARD_RETENTION_OPTIONS: [u32; 4] = [7, 30, 90, 0];
 pub const CLIPBOARD_MAX_ITEMS_OPTIONS: [u32; 5] = [200, 500, 1000, 3000, 10000];
+pub const MAX_EXCLUDED_APPS: usize = 50;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -243,6 +244,8 @@ pub struct ClipboardConfig {
     pub max_items: u32,
     pub open_hotkey_enabled: bool,
     pub pause_hotkey_enabled: bool,
+    pub mask_financial: bool,
+    pub excluded_apps: Vec<String>,
 }
 
 impl Default for ClipboardConfig {
@@ -253,8 +256,48 @@ impl Default for ClipboardConfig {
             max_items: 1000,
             open_hotkey_enabled: false,
             pause_hotkey_enabled: false,
+            mask_financial: false,
+            excluded_apps: Vec::new(),
         }
     }
+}
+
+/// Normalize process names: lowercase base name, `.exe` when no extension,
+/// de-duplicated and capped at `MAX_EXCLUDED_APPS`.
+pub fn normalize_excluded_apps(apps: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in apps {
+        for line in raw.lines() {
+            for part in line.split([';', ',']) {
+                let trimmed = part.trim().trim_matches('"').trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+                let mut name = base.to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                if !name.contains('.') {
+                    name.push_str(".exe");
+                }
+                if name.len() > 64 || name.ends_with('.') {
+                    continue;
+                }
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+                if out.len() >= MAX_EXCLUDED_APPS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_excluded_apps_text(text: &str) -> Vec<String> {
+    normalize_excluded_apps(&[text.to_string()])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +440,7 @@ impl Config {
         );
         self.clipboard.max_items =
             snap(self.clipboard.max_items, &CLIPBOARD_MAX_ITEMS_OPTIONS, 1000);
+        self.clipboard.excluded_apps = normalize_excluded_apps(&self.clipboard.excluded_apps);
         let h = &mut self.hotkeys;
         if !h.clean.is_valid() {
             h.clean = DEFAULT_CLEAN_HOTKEY;
@@ -808,6 +852,43 @@ mod tests {
         duplicate_night.hotkeys.night_pause = DEFAULT_CLIPBOARD_PAUSE_HOTKEY;
         duplicate_night.normalize();
         assert_eq!(duplicate_night.hotkeys, HotkeysConfig::default());
+    }
+
+    #[test]
+    fn excluded_apps_normalize_and_parse() {
+        let apps = normalize_excluded_apps(&[
+            "C:\\Program Files\\Bank\\BankApp.EXE".to_string(),
+            "Chrome; chrome\n iexplore.exe, chrome.exe".to_string(),
+            "\"KakaoTalk\"".to_string(),
+            "  ".to_string(),
+        ]);
+        assert_eq!(
+            apps,
+            vec![
+                "bankapp.exe".to_string(),
+                "chrome.exe".to_string(),
+                "iexplore.exe".to_string(),
+                "kakaotalk.exe".to_string()
+            ]
+        );
+        assert_eq!(
+            parse_excluded_apps_text("IEXPLORE\r\nchrome\r\n"),
+            vec!["iexplore.exe".to_string(), "chrome.exe".to_string()]
+        );
+        let many: Vec<String> = (0..80).map(|i| format!("app{i}.exe")).collect();
+        assert_eq!(normalize_excluded_apps(&many).len(), MAX_EXCLUDED_APPS);
+
+        let mut c = Config::default();
+        c.clipboard.excluded_apps = vec!["BankApp".to_string()];
+        c.clipboard.mask_financial = true;
+        c.normalize();
+        assert_eq!(c.clipboard.excluded_apps, vec!["bankapp.exe".to_string()]);
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
+
+        let partial: Config = serde_json::from_str(r#"{"clipboard":{"enabled":true}}"#).unwrap();
+        assert!(partial.clipboard.excluded_apps.is_empty());
+        assert!(!partial.clipboard.mask_financial);
     }
 
     #[test]

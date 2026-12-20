@@ -466,6 +466,123 @@ pub fn is_sensitive_text(text: &str) -> bool {
     })
 }
 
+/// Mask account/phone-like hyphenated numbers (keep the last 4 digits) and
+/// OTP-like numbers next to verification keywords (keep the last 2 digits).
+/// Returns `None` when nothing needed masking.
+pub fn mask_financial_text(text: &str) -> Option<String> {
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let masked = mask_financial_line(line);
+        changed |= masked != line;
+        lines.push(masked);
+    }
+    changed.then(|| lines.join("\n"))
+}
+
+fn mask_financial_line(line: &str) -> String {
+    let lower = line.to_lowercase();
+    let otp_context = [
+        "인증번호",
+        "인증 번호",
+        "인증코드",
+        "인증 코드",
+        "보안코드",
+        "보안 코드",
+        "otp",
+        "verification code",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword));
+    let mut out = String::with_capacity(line.len());
+    for chunk in line.split_inclusive(char::is_whitespace) {
+        let core = chunk.trim_end_matches(char::is_whitespace);
+        let suffix = &chunk[core.len()..];
+        let masked = mask_financial_token(core, otp_context);
+        out.push_str(&masked);
+        out.push_str(suffix);
+    }
+    out
+}
+
+fn mask_financial_token(token: &str, otp_context: bool) -> String {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ',' | '(' | ')' | '[' | ']' | ':' | ';' | '"' | '\''
+        )
+    });
+    if trimmed.is_empty() {
+        return token.to_string();
+    }
+    let start = token.find(trimmed).unwrap_or(0);
+    let end = start + trimmed.len();
+    let masked = if let Some(masked) = mask_hyphen_number(trimmed) {
+        masked
+    } else if otp_context {
+        mask_otp_digits(trimmed).unwrap_or_else(|| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+    if masked == trimmed {
+        return token.to_string();
+    }
+    format!("{}{}{}", &token[..start], masked, &token[end..])
+}
+
+/// `110-123-456789` -> `***-***-**6789` (at least 3 groups, 10-16 digits).
+fn mask_hyphen_number(token: &str) -> Option<String> {
+    if !token.contains('-') || !token.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        return None;
+    }
+    let groups: Vec<&str> = token.split('-').collect();
+    if !(3..=5).contains(&groups.len()) {
+        return None;
+    }
+    if groups
+        .iter()
+        .any(|g| g.is_empty() || g.len() > 8 || !g.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let digits: usize = groups.iter().map(|g| g.len()).sum();
+    if !(10..=16).contains(&digits) {
+        return None;
+    }
+    let keep = 4usize;
+    let mut seen_from_end = 0usize;
+    let mut out = String::with_capacity(token.len());
+    for ch in token.chars().rev() {
+        if ch == '-' {
+            out.push('-');
+        } else if seen_from_end < keep {
+            out.push(ch);
+            seen_from_end += 1;
+        } else {
+            out.push('*');
+        }
+    }
+    Some(out.chars().rev().collect())
+}
+
+/// 4-8 digit verification code -> keep last 2 digits, mask the rest.
+fn mask_otp_digits(token: &str) -> Option<String> {
+    if !(4..=8).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let keep = 2usize;
+    let masked = token
+        .chars()
+        .rev()
+        .enumerate()
+        .map(|(i, ch)| if i < keep { ch } else { '*' })
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    Some(masked)
+}
+
 fn is_card_line(line: &str) -> bool {
     let line = line.trim();
     if line.len() < 13 || line.len() > 32 {
@@ -847,6 +964,33 @@ mod tests {
         assert!(!is_sensitive_text("https://example.com/1234-5678"));
         assert!(!is_sensitive_text("2026-12-19 회의록"));
         assert!(!is_sensitive_text("hello"));
+    }
+
+    #[test]
+    fn financial_masking_hides_account_and_otp_digits() {
+        assert_eq!(
+            mask_financial_text("계좌 110-123-456789 로 입금"),
+            Some("계좌 ***-***-**6789 로 입금".to_string())
+        );
+        assert_eq!(
+            mask_financial_text("연락처 010-1234-5678 부탁해"),
+            Some("연락처 ***-****-5678 부탁해".to_string())
+        );
+        assert_eq!(
+            mask_financial_text("인증번호 123456 입력하세요"),
+            Some("인증번호 ****56 입력하세요".to_string())
+        );
+        assert_eq!(
+            mask_financial_text("OTP: [654321]"),
+            Some("OTP: [****21]".to_string())
+        );
+        // Standalone digits without verification context are left untouched.
+        assert_eq!(mask_financial_text("주문번호 123456"), None);
+        assert_eq!(mask_financial_text("2026-12-20 회의"), None);
+        assert_eq!(mask_financial_text("hello world"), None);
+        // Short or malformed hyphen numbers are not treated as accounts.
+        assert_eq!(mask_financial_text("1-2-3"), None);
+        assert_eq!(mask_financial_text("12345678901234567890"), None);
     }
 
     #[test]
