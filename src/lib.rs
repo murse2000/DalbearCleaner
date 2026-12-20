@@ -1,5 +1,6 @@
 pub mod app;
 pub mod autostart;
+pub mod backup;
 pub mod cleaner;
 pub mod clipboard;
 pub mod clipboard_history;

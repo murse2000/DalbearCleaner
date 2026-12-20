@@ -62,6 +62,9 @@ pub enum TrayCommand {
     ClipboardOpen = 11,
     ClipboardPause = 12,
     NightPause = 13,
+    ExportBackup = 14,
+    ImportBackup = 15,
+    OpenLog = 16,
 }
 
 impl TrayCommand {
@@ -80,6 +83,9 @@ impl TrayCommand {
             11 => Some(Self::ClipboardOpen),
             12 => Some(Self::ClipboardPause),
             13 => Some(Self::NightPause),
+            14 => Some(Self::ExportBackup),
+            15 => Some(Self::ImportBackup),
+            16 => Some(Self::OpenLog),
             _ => None,
         }
     }
@@ -420,6 +426,24 @@ fn show_context_menu(app: &mut App, x: i32, y: i32, previous_foreground: HWND) {
             TrayCommand::OpenDataFolder as usize,
             w!("데이터 폴더 열기"),
         );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayCommand::OpenLog as usize,
+            w!("로그 보기"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayCommand::ExportBackup as usize,
+            w!("설정·기록 내보내기..."),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TrayCommand::ImportBackup as usize,
+            w!("설정·기록 가져오기..."),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let autostart_on = app
             .shared
@@ -488,6 +512,9 @@ fn show_context_menu(app: &mut App, x: i32, y: i32, previous_foreground: HWND) {
             Some(TrayCommand::InstallUpdate) => app.confirm_install_update(),
             Some(TrayCommand::CheckUpdate) => app.request_update_check_manual(),
             Some(TrayCommand::OpenDataFolder) => app.open_data_folder(),
+            Some(TrayCommand::ExportBackup) => app.export_backup(),
+            Some(TrayCommand::ImportBackup) => app.import_backup(),
+            Some(TrayCommand::OpenLog) => app.open_log_window(),
             Some(TrayCommand::ToggleAutostart) => {
                 let current = app
                     .shared
@@ -588,6 +615,18 @@ mod tests {
         assert_eq!(
             TrayCommand::from_id(TrayCommand::NightPause as u32),
             Some(TrayCommand::NightPause)
+        );
+        assert_eq!(
+            TrayCommand::from_id(TrayCommand::ExportBackup as u32),
+            Some(TrayCommand::ExportBackup)
+        );
+        assert_eq!(
+            TrayCommand::from_id(TrayCommand::ImportBackup as u32),
+            Some(TrayCommand::ImportBackup)
+        );
+        assert_eq!(
+            TrayCommand::from_id(TrayCommand::OpenLog as u32),
+            Some(TrayCommand::OpenLog)
         );
     }
 

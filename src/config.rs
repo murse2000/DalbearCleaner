@@ -14,9 +14,11 @@ pub const NIGHT_HOUR_OPTIONS: [u32; 24] = [
     0, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660, 720, 780, 840, 900, 960, 1020, 1080,
     1140, 1200, 1260, 1320, 1380,
 ];
-pub const KEEP_AWAKE_DURATION_OPTIONS: [u32; 4] = [0, 30, 60, 120];
+pub const KEEP_AWAKE_DURATION_OPTIONS: [u32; 7] = [0, 15, 30, 60, 120, 240, 480];
 pub const CLIPBOARD_RETENTION_OPTIONS: [u32; 4] = [7, 30, 90, 0];
 pub const CLIPBOARD_MAX_ITEMS_OPTIONS: [u32; 5] = [200, 500, 1000, 3000, 10000];
+pub const CLIPBOARD_IMAGE_MB_OPTIONS: [u32; 4] = [1, 2, 4, 8];
+pub const CLIPBOARD_IMAGE_COUNT_OPTIONS: [u32; 4] = [20, 50, 100, 200];
 pub const MAX_EXCLUDED_APPS: usize = 50;
 pub const MAX_SENSITIVE_WORDS: usize = 50;
 pub const MAX_SENSITIVE_WORD_CHARS: usize = 64;
@@ -262,6 +264,8 @@ pub struct ClipboardConfig {
     pub pause_hotkey_enabled: bool,
     pub mask_financial: bool,
     pub mask_sensitive: bool,
+    pub image_max_mb: u32,
+    pub image_max_items: u32,
     pub excluded_apps: Vec<String>,
     pub sensitive_words: Vec<String>,
 }
@@ -276,6 +280,8 @@ impl Default for ClipboardConfig {
             pause_hotkey_enabled: false,
             mask_financial: false,
             mask_sensitive: false,
+            image_max_mb: 4,
+            image_max_items: 100,
             excluded_apps: Vec::new(),
             sensitive_words: Vec::new(),
         }
@@ -494,6 +500,13 @@ impl Config {
         );
         self.clipboard.max_items =
             snap(self.clipboard.max_items, &CLIPBOARD_MAX_ITEMS_OPTIONS, 1000);
+        self.clipboard.image_max_mb =
+            snap(self.clipboard.image_max_mb, &CLIPBOARD_IMAGE_MB_OPTIONS, 4);
+        self.clipboard.image_max_items = snap(
+            self.clipboard.image_max_items,
+            &CLIPBOARD_IMAGE_COUNT_OPTIONS,
+            100,
+        );
         self.clipboard.excluded_apps = normalize_excluded_apps(&self.clipboard.excluded_apps);
         self.clipboard.sensitive_words = normalize_sensitive_words(&self.clipboard.sensitive_words);
         let h = &mut self.hotkeys;
@@ -785,7 +798,11 @@ mod tests {
         assert!(!c.keep_awake.keep_display_on);
         assert_eq!(c.keep_awake.duration_minutes, 0);
         assert!(c.keep_awake.disable_on_battery);
-        assert_eq!(KEEP_AWAKE_DURATION_OPTIONS, [0, 30, 60, 120]);
+        assert_eq!(KEEP_AWAKE_DURATION_OPTIONS, [0, 15, 30, 60, 120, 240, 480]);
+        assert_eq!(CLIPBOARD_IMAGE_MB_OPTIONS, [1, 2, 4, 8]);
+        assert_eq!(CLIPBOARD_IMAGE_COUNT_OPTIONS, [20, 50, 100, 200]);
+        assert_eq!(Config::default().clipboard.image_max_mb, 4);
+        assert_eq!(Config::default().clipboard.image_max_items, 100);
 
         let partial: Config =
             serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
@@ -996,6 +1013,23 @@ mod tests {
         assert_eq!(c.clipboard.sensitive_words, vec!["secret".to_string()]);
         let text = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn image_options_roundtrip_and_normalize() {
+        let mut c = Config::default();
+        c.clipboard.image_max_mb = 5;
+        c.clipboard.image_max_items = 150;
+        c.normalize();
+        assert_eq!(c.clipboard.image_max_mb, 4);
+        assert_eq!(c.clipboard.image_max_items, 100);
+        c.clipboard.image_max_mb = 8;
+        c.clipboard.image_max_items = 200;
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), c);
+        let partial: Config = serde_json::from_str(r#"{"clipboard":{"enabled":true}}"#).unwrap();
+        assert_eq!(partial.clipboard.image_max_mb, 4);
+        assert_eq!(partial.clipboard.image_max_items, 100);
     }
 
     #[test]

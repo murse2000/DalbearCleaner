@@ -6,12 +6,14 @@ mod clipboard_window;
 mod controls;
 mod format;
 mod hotkey_window;
+mod log_window;
 mod meter;
 mod trend;
 
 pub use clipboard_protect::ClipboardProtectWindow;
 pub use clipboard_window::ClipboardWindow;
 pub use hotkey_window::HotkeyWindow;
+pub use log_window::LogWindow;
 
 pub use controls::{
     combo_selected_value, enable_window, focus_next_control, is_checked, set_check,
@@ -392,6 +394,15 @@ pub fn register_classes(hinst: HINSTANCE) {
             ..Default::default()
         };
         let _ = RegisterClassExW(&picker_wc);
+        let log_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(log_window::log_wndproc),
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: w!("DalbearLogViewer"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&log_wc);
     }
 }
 
@@ -496,6 +507,8 @@ pub fn create(parent: HWND) -> Ui {
             0 => "무기한".to_string(),
             60 => "1시간".to_string(),
             120 => "2시간".to_string(),
+            240 => "4시간".to_string(),
+            480 => "8시간".to_string(),
             v => format!("{v}분"),
         })
         .collect();

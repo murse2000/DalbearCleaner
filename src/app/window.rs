@@ -68,6 +68,7 @@ unsafe extern "system" fn main_wndproc(
                 app.clipboard_window.destroy();
                 app.hotkey_window.destroy();
                 app.protect_window.destroy();
+                app.log_window.destroy();
                 app.tray.remove();
                 if let Err(err) = crate::hotkey::unregister(hwnd) {
                     log::warn(&format!("전역 단축키 해제 실패: {err}"));
@@ -241,6 +242,7 @@ unsafe extern "system" fn main_wndproc(
                     app.clipboard_window.destroy();
                     app.hotkey_window.destroy();
                     app.protect_window.destroy();
+                    app.log_window.destroy();
                     app.tray.remove();
                     PostQuitMessage(0);
                 }
@@ -365,6 +367,10 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
         if !protect_hwnd.0.is_null() && unsafe { IsDialogMessageW(protect_hwnd, &msg) }.as_bool() {
             continue;
         }
+        let log_hwnd = unsafe { (*app_ptr).log_window.hwnd() };
+        if !log_hwnd.0.is_null() && unsafe { IsDialogMessageW(log_hwnd, &msg) }.as_bool() {
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -376,6 +382,7 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
         (*app_ptr).clipboard_window.destroy();
         (*app_ptr).hotkey_window.destroy();
         (*app_ptr).protect_window.destroy();
+        (*app_ptr).log_window.destroy();
         (*app_ptr).shared.restore_night_color();
         crate::keep_awake::release();
         drop(Box::from_raw(app_ptr));

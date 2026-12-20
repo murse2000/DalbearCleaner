@@ -149,6 +149,7 @@ pub struct App {
     clipboard_window: ui::ClipboardWindow,
     hotkey_window: ui::HotkeyWindow,
     protect_window: ui::ClipboardProtectWindow,
+    log_window: ui::LogWindow,
     clipboard_save_error_at: Option<Instant>,
 }
 
@@ -188,6 +189,7 @@ impl App {
             clipboard_window: ui::ClipboardWindow::default(),
             hotkey_window: ui::HotkeyWindow::default(),
             protect_window: ui::ClipboardProtectWindow::default(),
+            log_window: ui::LogWindow::default(),
             clipboard_save_error_at: None,
         }
     }
@@ -220,6 +222,7 @@ impl App {
         self.clipboard_window.init(self.shared.clone(), self.hwnd);
         self.hotkey_window.init(self.shared.clone(), self.hwnd);
         self.protect_window.init(self.shared.clone(), self.hwnd);
+        self.log_window.init(self.hwnd);
         let cfg = self
             .shared
             .config
@@ -936,6 +939,7 @@ impl App {
         self.clipboard_window.set_theme(dark);
         self.hotkey_window.set_theme(dark);
         self.protect_window.set_theme(dark);
+        self.log_window.set_theme(dark);
     }
 
     fn on_setting_change(&mut self) {
@@ -1017,6 +1021,7 @@ impl App {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             guard.prune(now, cfg.clipboard.retention_days, cfg.clipboard.max_items);
+            guard.enforce_image_limit(cfg.clipboard.image_max_items);
             guard.enforce_budget();
             guard.clone()
         };
@@ -1080,7 +1085,8 @@ impl App {
             }
             ReadOutcome::Payload(ClipboardPayload::Files(files)) => CapturedPayload::Files(files),
             ReadOutcome::Payload(ClipboardPayload::Image(dib)) => {
-                match crate::clipboard_image::dib_to_png_image(&dib) {
+                let limit = cfg.clipboard.image_max_mb as usize * 1024 * 1024;
+                match crate::clipboard_image::dib_to_png_image_with_limit(&dib, limit) {
                     Ok(image) => CapturedPayload::Image(image),
                     Err(err) => {
                         log::warn(&format!("클립보드 이미지 기록 건너뜀: {err}"));
@@ -1111,6 +1117,7 @@ impl App {
                 return;
             }
             guard.prune(now, cfg.clipboard.retention_days, cfg.clipboard.max_items);
+            guard.enforce_image_limit(cfg.clipboard.image_max_items);
             guard.enforce_budget();
             guard.clone()
         };
@@ -1120,7 +1127,175 @@ impl App {
     }
 
     fn on_clipboard_sync(&mut self) {
+        self.prune_clipboard();
+    }
+
+    pub fn open_log_window(&mut self) {
+        self.log_window.open();
+    }
+
+    pub fn export_backup(&mut self) {
+        let Some(path) = crate::backup::choose_export_path(self.hwnd) else {
+            return;
+        };
+        let cfg = self.config_snapshot();
+        let history = self
+            .shared
+            .clipboard_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let prompt = wide(
+            "백업을 암호화하여 저장하시겠습니까?\n\n예: 현재 Windows 계정에서만 복호화할 수 있습니다(권장).\n아니오: 평문 JSON으로 저장합니다.",
+        );
+        let title = wide("백업 내보내기");
+        let encrypted = unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                PCWSTR(prompt.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_YESNO | MB_ICONQUESTION,
+            ) == IDYES
+        };
+        let result = if encrypted {
+            crate::backup::encrypted_blob(&cfg, &history)
+        } else {
+            crate::backup::plain_json(&cfg, &history)
+        }
+        .and_then(|bytes| crate::backup::write_file(&path, &bytes));
+        match result {
+            Ok(()) => {
+                log::info(&format!("백업 내보내기 완료: {}", path.display()));
+                self.balloon(
+                    "백업 내보내기 완료",
+                    &format!("설정과 클립보드 기록을 저장했습니다.\n{}", path.display()),
+                    NIIF_INFO,
+                );
+            }
+            Err(err) => {
+                log::error(&format!("백업 내보내기 실패: {err}"));
+                self.balloon(
+                    "백업 내보내기 실패",
+                    &format!("백업을 저장하지 못했습니다.\n{err}"),
+                    NIIF_ERROR,
+                );
+            }
+        }
+    }
+
+    pub fn import_backup(&mut self) {
+        let Some(path) = crate::backup::choose_import_path(self.hwnd) else {
+            return;
+        };
+        let backup = match crate::backup::read_file(&path) {
+            Ok(backup) => backup,
+            Err(err) => {
+                log::error(&format!("백업 가져오기 실패: {err}"));
+                self.balloon(
+                    "백업 가져오기 실패",
+                    &format!("백업을 읽지 못했습니다.\n{err}"),
+                    NIIF_ERROR,
+                );
+                return;
+            }
+        };
+        if !confirm(
+            self.hwnd,
+            "백업의 설정과 클립보드 기록으로 덮어쓰시겠습니까?\n현재 설정과 기록은 사라지며, Windows 시작 시 실행 설정은 유지됩니다.",
+            "백업 가져오기",
+        ) {
+            return;
+        }
+        let current_autostart = self.config_snapshot().general.run_at_startup;
+        let mut new_cfg = backup.config;
+        new_cfg.general.run_at_startup = current_autostart;
+        new_cfg.normalize();
+        let new_history = backup.clipboard;
+
+        self.shared.shutdown_clipboard_saver();
+        let save_result =
+            clipboard_history::save(&new_history).and_then(|_| config::save(&new_cfg));
+        if let Err(err) = save_result {
+            log::error(&format!("백업 가져오기 저장 실패: {err}"));
+            self.shared.start_clipboard_saver();
+            self.balloon(
+                "백업 가져오기 실패",
+                &format!("백업을 저장하지 못했습니다.\n{err}"),
+                NIIF_ERROR,
+            );
+            return;
+        }
+        *self
+            .shared
+            .clipboard_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = new_history;
+        *self.shared.config.lock().unwrap_or_else(|e| e.into_inner()) = new_cfg;
+        self.shared.clipboard_ignore_seq.store(0, Ordering::SeqCst);
+        self.shared.start_clipboard_saver();
+        self.shared.set_clipboard_paused(false);
+        self.shared.set_night_color_paused(false);
+        self.sync_hotkeys_with_config();
+        let cfg = self.config_snapshot();
+        self.shared.restore_night_color();
+        self.ui.apply_config(&cfg);
+        self.ui.apply_enabled(&cfg, self.cleaning);
+        self.ui.set_tray_hint(cfg.general.tray_click_action);
+        self.sync_keep_awake(&cfg, true);
         self.update_clipboard_status();
+        self.clipboard_window.refresh_if_visible();
+        self.hotkey_window.refresh_from_config();
+        self.protect_window.refresh_from_config();
+        self.apply_theme(theme::resolve(cfg.general.theme));
+        log::info(&format!("백업 가져오기 완료: {}", path.display()));
+        self.balloon(
+            "백업 가져오기 완료",
+            "설정과 클립보드 기록을 가져왔습니다.",
+            NIIF_INFO,
+        );
+    }
+
+    /// Re-register all global hotkeys from the current in-memory config.
+    fn sync_hotkeys_with_config(&mut self) {
+        let _ = crate::hotkey::unregister(self.hwnd);
+        let _ = crate::hotkey::unregister_clipboard(self.hwnd);
+        let _ = crate::hotkey::unregister_clipboard_pause(self.hwnd);
+        let _ = crate::hotkey::unregister_night_pause(self.hwnd);
+        let mut changed = false;
+        {
+            let mut cfg = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            if cfg.general.hotkey_enabled
+                && crate::hotkey::register(self.hwnd, &cfg.hotkeys.clean).is_err()
+            {
+                cfg.general.hotkey_enabled = false;
+                changed = true;
+            }
+            if cfg.clipboard.open_hotkey_enabled
+                && crate::hotkey::register_clipboard(self.hwnd, &cfg.hotkeys.clipboard).is_err()
+            {
+                cfg.clipboard.open_hotkey_enabled = false;
+                changed = true;
+            }
+            if cfg.clipboard.pause_hotkey_enabled
+                && crate::hotkey::register_clipboard_pause(self.hwnd, &cfg.hotkeys.clipboard_pause)
+                    .is_err()
+            {
+                cfg.clipboard.pause_hotkey_enabled = false;
+                changed = true;
+            }
+            if cfg.night_color.pause_hotkey_enabled
+                && crate::hotkey::register_night_pause(self.hwnd, &cfg.hotkeys.night_pause).is_err()
+            {
+                cfg.night_color.pause_hotkey_enabled = false;
+                changed = true;
+            }
+            if changed && let Err(err) = config::save(&cfg) {
+                log::warn(&format!("설정 저장 실패: {err}"));
+            }
+        }
+        let cfg = self.config_snapshot();
+        self.ui.apply_config(&cfg);
+        self.ui.apply_enabled(&cfg, self.cleaning);
     }
 
     fn commit_night_latitude(&mut self) {

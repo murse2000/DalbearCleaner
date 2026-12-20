@@ -198,6 +198,33 @@ impl ClipboardHistory {
         }
     }
 
+    /// Keep at most `max_images` image items by dropping the oldest unpinned
+    /// images (pinned images are never removed automatically).
+    pub fn enforce_image_limit(&mut self, max_images: u32) -> bool {
+        let max_images = max_images as usize;
+        let mut removed = false;
+        while self
+            .items
+            .iter()
+            .filter(|it| it.kind == ClipKind::Image)
+            .count()
+            > max_images
+        {
+            match self
+                .items
+                .iter()
+                .rposition(|it| it.kind == ClipKind::Image && !it.pinned)
+            {
+                Some(pos) => {
+                    self.items.remove(pos);
+                    removed = true;
+                }
+                None => break,
+            }
+        }
+        removed
+    }
+
     /// Remove the oldest unpinned items until the serialized JSON fits `max_bytes`.
     pub fn trim_to_budget(&mut self, max_bytes: usize) -> bool {
         let mut removed = false;
@@ -848,7 +875,7 @@ pub fn save_to(path: &Path, history: &ClipboardHistory) -> Result<(), String> {
     Ok(())
 }
 
-fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: plain.len() as u32,
         pbData: plain.as_ptr() as *mut u8,
@@ -861,7 +888,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     Ok(copy_and_free_blob(&output))
 }
 
-fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: cipher.len() as u32,
         pbData: cipher.as_ptr() as *mut u8,
@@ -912,6 +939,46 @@ mod tests {
             height: 1080,
             bytes: 512 * 1024,
         }
+    }
+
+    #[test]
+    fn image_limit_removes_oldest_unpinned_images_only() {
+        let mut history = ClipboardHistory::default();
+        for i in 0..4u8 {
+            let image = ClipboardImage {
+                png_base64: format!("image-{i}"),
+                width: 10,
+                height: 10,
+                bytes: 10,
+            };
+            assert!(history.push_image(image, "t", i as u64));
+        }
+        // Pin the newest image so it survives the limit.
+        let pinned_id = history.items[0].id;
+        history.toggle_pin(pinned_id);
+        // Push a text item to make sure non-image items are never touched.
+        history.push_text("text item", "t", 10);
+        assert!(history.enforce_image_limit(2));
+        let images: Vec<&ClipItem> = history
+            .items
+            .iter()
+            .filter(|it| it.kind == ClipKind::Image)
+            .collect();
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().any(|it| it.id == pinned_id));
+        assert!(history.items.iter().any(|it| it.kind == ClipKind::Text));
+        // Not over the limit -> unchanged.
+        assert!(!history.enforce_image_limit(2));
+        // Zero limit removes all unpinned images but keeps pinned ones.
+        assert!(history.enforce_image_limit(0));
+        assert_eq!(
+            history
+                .items
+                .iter()
+                .filter(|it| it.kind == ClipKind::Image)
+                .count(),
+            1
+        );
     }
 
     #[test]

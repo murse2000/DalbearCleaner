@@ -100,9 +100,18 @@ impl Drop for ImageBitmap {
 
 /// Convert clipboard CF_DIB/CF_DIBV5 bytes into a PNG-backed history image.
 pub fn dib_to_png_image(dib: &[u8]) -> Result<ClipboardImage, String> {
+    dib_to_png_image_with_limit(dib, MAX_IMAGE_PNG_BYTES)
+}
+
+/// Same as [`dib_to_png_image`] but enforces a caller-provided PNG size cap.
+pub fn dib_to_png_image_with_limit(
+    dib: &[u8],
+    max_png_bytes: usize,
+) -> Result<ClipboardImage, String> {
     if dib.len() > MAX_CAPTURE_DIB_BYTES {
         return Err("이미지가 너무 커서 기록하지 않습니다".to_string());
     }
+    let max_png_bytes = max_png_bytes.min(MAX_DECODE_PNG_BYTES);
     let parsed = parse_dib(dib)?;
     let _com = ComGuard::new()?;
     let hdc = unsafe { GetDC(None) };
@@ -125,7 +134,7 @@ pub fn dib_to_png_image(dib: &[u8]) -> Result<ClipboardImage, String> {
     if hbitmap.0.is_null() {
         return Err("클립보드 이미지를 비트맵으로 변환하지 못했습니다".to_string());
     }
-    let result = encode_hbitmap_to_png(hbitmap, parsed.width, parsed.height);
+    let result = encode_hbitmap_to_png(hbitmap, parsed.width, parsed.height, max_png_bytes);
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbitmap.0));
     }
@@ -136,6 +145,7 @@ fn encode_hbitmap_to_png(
     hbitmap: HBITMAP,
     width: u32,
     height: u32,
+    max_png_bytes: usize,
 ) -> Result<ClipboardImage, String> {
     let _com = ComGuard::new()?;
     let factory = create_factory()?;
@@ -184,11 +194,11 @@ fn encode_hbitmap_to_png(
     }
     drop(stream);
 
-    if png.len() > MAX_IMAGE_PNG_BYTES {
+    if png.len() > max_png_bytes {
         return Err(format!(
             "이미지 PNG가 너무 큽니다 ({} bytes, 최대 {} bytes)",
             png.len(),
-            MAX_IMAGE_PNG_BYTES
+            max_png_bytes
         ));
     }
     Ok(ClipboardImage {

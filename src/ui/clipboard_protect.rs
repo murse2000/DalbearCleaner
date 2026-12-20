@@ -18,18 +18,18 @@ use windows::Win32::System::SystemServices::SS_LEFT;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_KILLFOCUS,
-    GWLP_USERDATA, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, MB_ICONERROR, MB_OK,
-    MessageBoxW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_NCCREATE,
-    WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
+    BN_CLICKED, CBN_SELCHANGE, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    EN_KILLFOCUS, GWLP_USERDATA, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, MB_ICONERROR,
+    MB_OK, MessageBoxW, PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_NCCREATE, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
 const LOGICAL_W: i32 = 400;
-const LOGICAL_H: i32 = 486;
+const LOGICAL_H: i32 = 490;
 
 const ID_EDIT_EXCLUDED: usize = 841;
 const ID_CHK_MASK: usize = 842;
@@ -39,6 +39,8 @@ const ID_BTN_CLOSE: usize = 845;
 const ID_BTN_PICK: usize = 846;
 const ID_CHK_SENSITIVE_MASK: usize = 847;
 const ID_EDIT_WORDS: usize = 848;
+const ID_CMB_IMAGE_MB: usize = 849;
+const ID_CMB_IMAGE_COUNT: usize = 850;
 
 fn window_style() -> WINDOW_STYLE {
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0)
@@ -48,7 +50,7 @@ fn pause_hotkey_text(chord_label: &str) -> String {
     format!("전역 단축키로 클립보드 기록 일시 정지 ({chord_label})")
 }
 
-const NOTE_TEXT: &str = "제외 앱 전면 시 기록 안 함. 확장자 생략 시 .exe, 대소문자 무시.\n가려서 저장: 카드 끝4·주민 앞6자리, 계좌·전화 끝4, 인증번호 끝2자리를 *로 가림.\n항상 가릴 단어는 영문 대소문자 무시하고 *로 바꿔 저장합니다.\n비밀번호 관리자 제외 포맷은 항상 기록하지 않습니다.";
+const NOTE_TEXT: &str = "제외 앱 전면 시 기록 안 함(.exe 자동, 대소문자 무시).\n가려서 저장: 카드 끝4·주민 앞6, 계좌·전화 끝4, 인증번호 끝2자리.\n항상 가릴 단어는 대소문자 무시하고 *로 저장. 비밀번호 관리자 제외 포맷은 항상 미기록.";
 
 pub struct ClipboardProtectWindow {
     shared: Option<Arc<Shared>>,
@@ -67,6 +69,10 @@ pub struct ClipboardProtectWindow {
     chk_pause_hotkey: HWND,
     lbl_words: HWND,
     edt_words: HWND,
+    lbl_image_mb: HWND,
+    cmb_image_mb: HWND,
+    lbl_image_count: HWND,
+    cmb_image_count: HWND,
     lbl_note: HWND,
     btn_save: HWND,
     btn_close: HWND,
@@ -91,6 +97,10 @@ impl Default for ClipboardProtectWindow {
             chk_pause_hotkey: HWND::default(),
             lbl_words: HWND::default(),
             edt_words: HWND::default(),
+            lbl_image_mb: HWND::default(),
+            cmb_image_mb: HWND::default(),
+            lbl_image_count: HWND::default(),
+            cmb_image_count: HWND::default(),
             lbl_note: HWND::default(),
             btn_save: HWND::default(),
             btn_close: HWND::default(),
@@ -191,6 +201,16 @@ impl ClipboardProtectWindow {
         }
         set_text(self.edt_excluded, &cfg.clipboard.excluded_apps.join("\r\n"));
         set_text(self.edt_words, &cfg.clipboard.sensitive_words.join("\r\n"));
+        set_combo_by_value(
+            self.cmb_image_mb,
+            &crate::config::CLIPBOARD_IMAGE_MB_OPTIONS,
+            cfg.clipboard.image_max_mb,
+        );
+        set_combo_by_value(
+            self.cmb_image_count,
+            &crate::config::CLIPBOARD_IMAGE_COUNT_OPTIONS,
+            cfg.clipboard.image_max_items,
+        );
         set_check(self.chk_sensitive_mask, cfg.clipboard.mask_sensitive);
         set_check(self.chk_mask, cfg.clipboard.mask_financial);
         set_check(self.chk_pause_hotkey, cfg.clipboard.pause_hotkey_enabled);
@@ -272,6 +292,18 @@ impl ClipboardProtectWindow {
             hinst,
         );
         self.edt_words = make_multiline_edit(parent, "", ID_EDIT_WORDS, hinst);
+        let image_mb_items: Vec<String> = crate::config::CLIPBOARD_IMAGE_MB_OPTIONS
+            .iter()
+            .map(|v| format!("{v} MB"))
+            .collect();
+        let image_count_items: Vec<String> = crate::config::CLIPBOARD_IMAGE_COUNT_OPTIONS
+            .iter()
+            .map(|v| format!("{v}개"))
+            .collect();
+        self.lbl_image_mb = make_label(parent, "이미지 크기", SS_LEFT, hinst);
+        self.cmb_image_mb = make_combo(parent, ID_CMB_IMAGE_MB, &image_mb_items, hinst);
+        self.lbl_image_count = make_label(parent, "이미지 개수", SS_LEFT, hinst);
+        self.cmb_image_count = make_combo(parent, ID_CMB_IMAGE_COUNT, &image_count_items, hinst);
         self.lbl_note = make_label(parent, NOTE_TEXT, SS_LEFT, hinst);
         self.btn_save = make_button(parent, "저장", ID_BTN_SAVE, hinst, false);
         self.btn_close = make_button(parent, "닫기", ID_BTN_CLOSE, hinst, false);
@@ -297,6 +329,10 @@ impl ClipboardProtectWindow {
             }
             set_font(self.lbl_words, self.fonts.small);
             set_font(self.edt_words, self.fonts.body);
+            set_font(self.lbl_image_mb, self.fonts.body);
+            set_font(self.cmb_image_mb, self.fonts.body);
+            set_font(self.lbl_image_count, self.fonts.body);
+            set_font(self.cmb_image_count, self.fonts.body);
             set_font(self.lbl_note, self.fonts.small);
             set_font(self.btn_save, self.fonts.body);
             set_font(self.btn_close, self.fonts.body);
@@ -312,11 +348,15 @@ impl ClipboardProtectWindow {
         place_rect(self.chk_sensitive_mask, 24, 196, 352, 18, self.dpi);
         place_rect(self.chk_mask, 24, 218, 352, 18, self.dpi);
         place_rect(self.chk_pause_hotkey, 24, 240, 352, 18, self.dpi);
-        place_rect(self.lbl_words, 24, 266, 352, 14, self.dpi);
-        place_rect(self.edt_words, 12, 284, 376, 64, self.dpi);
-        place_rect(self.lbl_note, 24, 356, 352, 84, self.dpi);
-        place_rect(self.btn_save, 236, 450, 66, 26, self.dpi);
-        place_rect(self.btn_close, 310, 450, 66, 26, self.dpi);
+        place_rect(self.lbl_words, 24, 264, 352, 14, self.dpi);
+        place_rect(self.edt_words, 12, 280, 376, 60, self.dpi);
+        place_rect(self.lbl_image_mb, 24, 350, 64, 16, self.dpi);
+        move_control(self.cmb_image_mb, 92, 347, 84, 200, self.dpi);
+        place_rect(self.lbl_image_count, 196, 350, 72, 16, self.dpi);
+        move_control(self.cmb_image_count, 272, 347, 84, 200, self.dpi);
+        place_rect(self.lbl_note, 24, 378, 352, 64, self.dpi);
+        place_rect(self.btn_save, 236, 452, 66, 26, self.dpi);
+        place_rect(self.btn_close, 310, 452, 66, 26, self.dpi);
     }
 
     fn resize_and_center(&self) {
@@ -464,6 +504,53 @@ impl ClipboardProtectWindow {
         log::info(&format!("클립보드 제외 앱 {}개 저장", list.len()));
     }
 
+    fn set_image_limits(&mut self, max_mb: Option<u32>, max_items: Option<u32>) {
+        let Some(shared) = self.shared.clone() else {
+            return;
+        };
+        let cfg = shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut candidate = cfg.clone();
+        if let Some(max_mb) = max_mb {
+            candidate.clipboard.image_max_mb = max_mb;
+        }
+        if let Some(max_items) = max_items {
+            candidate.clipboard.image_max_items = max_items;
+        }
+        if candidate.clipboard.image_max_mb == cfg.clipboard.image_max_mb
+            && candidate.clipboard.image_max_items == cfg.clipboard.image_max_items
+        {
+            return;
+        }
+        if let Err(err) = config::save(&candidate) {
+            self.show_error(
+                "설정 저장 실패",
+                &format!("설정을 저장하지 못했습니다.\n{err}"),
+            );
+            self.refresh_from_config();
+            return;
+        }
+        *shared.config.lock().unwrap_or_else(|e| e.into_inner()) = candidate;
+        log::info(&format!(
+            "클립보드 이미지 설정: 최대 {} MB, 최대 {}개 보관",
+            max_mb.unwrap_or(cfg.clipboard.image_max_mb),
+            max_items.unwrap_or(cfg.clipboard.image_max_items)
+        ));
+        if let Some(main) = shared.hwnd() {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(main),
+                    crate::app::WM_APP_CLIPBOARD_SYNC,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     fn set_mask_sensitive(&mut self, want: bool) {
         let Some(shared) = self.shared.clone() else {
             return;
@@ -573,6 +660,22 @@ impl ClipboardProtectWindow {
         match id {
             ID_EDIT_EXCLUDED if code == EN_KILLFOCUS => self.commit_excluded_apps(),
             ID_EDIT_WORDS if code == EN_KILLFOCUS => self.commit_words(),
+            ID_CMB_IMAGE_MB if code == CBN_SELCHANGE => {
+                if let Some(v) = combo_selected_value(
+                    self.cmb_image_mb,
+                    &crate::config::CLIPBOARD_IMAGE_MB_OPTIONS,
+                ) {
+                    self.set_image_limits(Some(v), None);
+                }
+            }
+            ID_CMB_IMAGE_COUNT if code == CBN_SELCHANGE => {
+                if let Some(v) = combo_selected_value(
+                    self.cmb_image_count,
+                    &crate::config::CLIPBOARD_IMAGE_COUNT_OPTIONS,
+                ) {
+                    self.set_image_limits(None, Some(v));
+                }
+            }
             ID_BTN_PICK if code == BN_CLICKED => {
                 if let Some(name) = super::app_picker::pick_running_app(self.hwnd) {
                     self.add_excluded_app(&name);
