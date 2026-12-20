@@ -11,6 +11,10 @@ pub const HOTKEY_ID: i32 = 1;
 pub const HOTKEY_LABEL: &str = "Ctrl+Alt+M";
 pub const HOTKEY_CLIPBOARD_ID: i32 = 2;
 pub const HOTKEY_CLIPBOARD_LABEL: &str = "Ctrl+Alt+V";
+pub const HOTKEY_CLIPBOARD_PAUSE_ID: i32 = 3;
+pub const HOTKEY_CLIPBOARD_PAUSE_LABEL: &str = "Ctrl+Alt+P";
+pub const HOTKEY_NIGHT_PAUSE_ID: i32 = 4;
+pub const HOTKEY_NIGHT_PAUSE_LABEL: &str = "Ctrl+Alt+N";
 
 pub fn modifiers(chord: &HotkeyChord) -> HOT_KEY_MODIFIERS {
     let mut flags = MOD_NOREPEAT;
@@ -57,10 +61,29 @@ pub fn unregister_clipboard(hwnd: HWND) -> Result<(), String> {
     unregister_id(hwnd, HOTKEY_CLIPBOARD_ID)
 }
 
+pub fn register_clipboard_pause(hwnd: HWND, chord: &HotkeyChord) -> Result<(), String> {
+    register_chord(hwnd, HOTKEY_CLIPBOARD_PAUSE_ID, chord)
+}
+
+pub fn unregister_clipboard_pause(hwnd: HWND) -> Result<(), String> {
+    unregister_id(hwnd, HOTKEY_CLIPBOARD_PAUSE_ID)
+}
+
+pub fn register_night_pause(hwnd: HWND, chord: &HotkeyChord) -> Result<(), String> {
+    register_chord(hwnd, HOTKEY_NIGHT_PAUSE_ID, chord)
+}
+
+pub fn unregister_night_pause(hwnd: HWND) -> Result<(), String> {
+    unregister_id(hwnd, HOTKEY_NIGHT_PAUSE_ID)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DEFAULT_CLEAN_HOTKEY, DEFAULT_CLIPBOARD_HOTKEY};
+    use crate::config::{
+        DEFAULT_CLEAN_HOTKEY, DEFAULT_CLIPBOARD_HOTKEY, DEFAULT_CLIPBOARD_PAUSE_HOTKEY,
+        DEFAULT_NIGHT_PAUSE_HOTKEY,
+    };
 
     #[test]
     fn default_labels_match_registered_hotkeys() {
@@ -68,9 +91,26 @@ mod tests {
         assert_eq!(HOTKEY_ID, 1);
         assert_eq!(HOTKEY_CLIPBOARD_LABEL, "Ctrl+Alt+V");
         assert_eq!(HOTKEY_CLIPBOARD_ID, 2);
-        assert_ne!(HOTKEY_ID, HOTKEY_CLIPBOARD_ID);
+        assert_eq!(HOTKEY_CLIPBOARD_PAUSE_LABEL, "Ctrl+Alt+P");
+        assert_eq!(HOTKEY_CLIPBOARD_PAUSE_ID, 3);
+        assert_eq!(HOTKEY_NIGHT_PAUSE_LABEL, "Ctrl+Alt+N");
+        assert_eq!(HOTKEY_NIGHT_PAUSE_ID, 4);
         assert_eq!(DEFAULT_CLEAN_HOTKEY.label(), HOTKEY_LABEL);
         assert_eq!(DEFAULT_CLIPBOARD_HOTKEY.label(), HOTKEY_CLIPBOARD_LABEL);
+        assert_eq!(
+            DEFAULT_CLIPBOARD_PAUSE_HOTKEY.label(),
+            HOTKEY_CLIPBOARD_PAUSE_LABEL
+        );
+        assert_eq!(DEFAULT_NIGHT_PAUSE_HOTKEY.label(), HOTKEY_NIGHT_PAUSE_LABEL);
+        let ids = [
+            HOTKEY_ID,
+            HOTKEY_CLIPBOARD_ID,
+            HOTKEY_CLIPBOARD_PAUSE_ID,
+            HOTKEY_NIGHT_PAUSE_ID,
+        ];
+        for (i, a) in ids.iter().enumerate() {
+            assert!(ids.iter().skip(i + 1).all(|b| a != b));
+        }
     }
 
     #[test]

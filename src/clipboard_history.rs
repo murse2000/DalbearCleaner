@@ -11,8 +11,8 @@ use windows::core::PCWSTR;
 
 pub const MAX_ITEM_CHARS: usize = 100_000;
 pub const MAX_FILES: usize = 1000;
-pub const MAX_PLAINTEXT_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const FILE_MAGIC: &[u8] = b"DBCL1";
 const PREVIEW_CHARS: usize = 80;
 const DETAIL_CHARS: usize = 96;
@@ -28,6 +28,7 @@ pub enum ClipKind {
     Text,
     Link,
     Files,
+    Image,
 }
 
 impl ClipKind {
@@ -36,8 +37,19 @@ impl ClipKind {
             Self::Text => "텍스트",
             Self::Link => "링크",
             Self::Files => "파일",
+            Self::Image => "이미지",
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardImage {
+    /// PNG bytes encoded with standard base64.
+    pub png_base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,6 +60,8 @@ pub struct ClipItem {
     pub text: String,
     #[serde(default)]
     pub files: Vec<String>,
+    #[serde(default)]
+    pub image: Option<ClipboardImage>,
     pub created_at: u64,
     #[serde(default)]
     pub time: String,
@@ -94,6 +108,7 @@ impl ClipboardHistory {
             kind,
             text,
             files: Vec::new(),
+            image: None,
             created_at: now,
             time: time.to_string(),
             pinned: false,
@@ -117,6 +132,30 @@ impl ClipboardHistory {
             kind: ClipKind::Files,
             text: String::new(),
             files,
+            image: None,
+            created_at: now,
+            time: time.to_string(),
+            pinned: false,
+        });
+        true
+    }
+
+    /// Record a copied image (PNG stored as base64 inside the history file).
+    pub fn push_image(&mut self, image: ClipboardImage, time: &str, now: u64) -> bool {
+        if image.png_base64.is_empty()
+            || image.width == 0
+            || image.height == 0
+            || image.width > crate::clipboard_image::MAX_IMAGE_DIM
+            || image.height > crate::clipboard_image::MAX_IMAGE_DIM
+        {
+            return false;
+        }
+        self.push(ClipItem {
+            id: 0,
+            kind: ClipKind::Image,
+            text: String::new(),
+            files: Vec::new(),
+            image: Some(image),
             created_at: now,
             time: time.to_string(),
             pinned: false,
@@ -126,11 +165,12 @@ impl ClipboardHistory {
 
     fn push(&mut self, mut item: ClipItem) {
         let mut pinned = item.pinned;
-        if let Some(pos) = self
-            .items
-            .iter()
-            .position(|it| it.kind == item.kind && it.text == item.text && it.files == item.files)
-        {
+        if let Some(pos) = self.items.iter().position(|it| {
+            it.kind == item.kind
+                && it.text == item.text
+                && it.files == item.files
+                && it.image == item.image
+        }) {
             let old = self.items.remove(pos);
             pinned = old.pinned;
         }
@@ -248,7 +288,12 @@ impl ClipboardHistory {
 
 fn item_estimate(item: &ClipItem) -> usize {
     let files: usize = item.files.iter().map(|path| path.len() + 4).sum();
-    item.text.len() + files + 96
+    let image = item
+        .image
+        .as_ref()
+        .map(|img| img.png_base64.len() + 64)
+        .unwrap_or(0);
+    item.text.len() + files + image + 96
 }
 
 fn serialized_len(history: &ClipboardHistory) -> usize {
@@ -302,10 +347,13 @@ pub fn query_is_chosung(query: &str) -> bool {
 }
 
 fn haystack(item: &ClipItem) -> String {
-    if item.kind == ClipKind::Files {
-        item.files.join("\n")
-    } else {
-        item.text.clone()
+    match item.kind {
+        ClipKind::Files => item.files.join("\n"),
+        ClipKind::Image => match &item.image {
+            Some(image) => format!("이미지 {}×{}", image.width, image.height),
+            None => "이미지".to_string(),
+        },
+        ClipKind::Text | ClipKind::Link => item.text.clone(),
     }
 }
 
@@ -357,6 +405,16 @@ pub fn preview(item: &ClipItem) -> String {
         } else {
             format!("파일 1개 · {first}")
         }
+    } else if item.kind == ClipKind::Image {
+        match &item.image {
+            Some(image) => format!(
+                "이미지 {}×{} · {}",
+                image.width,
+                image.height,
+                crate::clipboard_image::format_image_size(image.bytes)
+            ),
+            None => "이미지".to_string(),
+        }
     } else {
         let single = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
         truncate_display(&single, PREVIEW_CHARS)
@@ -367,6 +425,8 @@ pub fn preview(item: &ClipItem) -> String {
 pub fn detail_text(item: &ClipItem) -> String {
     if item.kind == ClipKind::Files {
         truncate_display(&item.files.join("  ·  "), DETAIL_CHARS)
+    } else if item.kind == ClipKind::Image {
+        preview(item)
     } else {
         let single = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
         truncate_display(&single, DETAIL_CHARS)
@@ -575,10 +635,48 @@ mod tests {
             kind: ClipKind::Text,
             text: text.to_string(),
             files: Vec::new(),
+            image: None,
             created_at: now,
             time: "2026-12-19 10:00".to_string(),
             pinned: false,
         }
+    }
+
+    fn sample_image() -> ClipboardImage {
+        ClipboardImage {
+            png_base64: "iVBORw0KGgo=".to_string(),
+            width: 1920,
+            height: 1080,
+            bytes: 512 * 1024,
+        }
+    }
+
+    #[test]
+    fn push_image_formats_preview_searches_and_dedupes() {
+        let mut history = ClipboardHistory::default();
+        let image = sample_image();
+        assert!(!history.push_image(
+            ClipboardImage {
+                png_base64: String::new(),
+                ..image.clone()
+            },
+            "t",
+            1
+        ));
+        assert!(history.push_image(image.clone(), "2026-12-19 10:00", 10));
+        assert_eq!(history.items[0].kind, ClipKind::Image);
+        assert_eq!(preview(&history.items[0]), "이미지 1920×1080 · 512 KB");
+        assert_eq!(detail_text(&history.items[0]), "이미지 1920×1080 · 512 KB");
+        assert_eq!(history.filtered_ids("이미지").len(), 1);
+        assert_eq!(history.filtered_ids("1920").len(), 1); // dimensions in haystack
+        assert_eq!(history.filtered_ids("ㅇㅁㅈ").len(), 1);
+
+        history.push_text("plain", "2026-12-19 10:01", 11);
+        assert!(history.push_image(image.clone(), "2026-12-19 10:02", 12));
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].kind, ClipKind::Image);
+        assert_eq!(history.items[0].created_at, 12);
+        assert_eq!(history.items[1].text, "plain");
     }
 
     #[test]
@@ -792,6 +890,7 @@ mod tests {
         history.push_text("비밀 메모", "2026-12-19 10:00", 100);
         history.push_text("https://example.com", "2026-12-19 10:01", 101);
         history.push_files(&[r"C:\temp\a.txt".to_string()], "2026-12-19 10:02", 102);
+        history.push_image(sample_image(), "2026-12-19 10:03", 103);
         let id = history.items[1].id;
         history.toggle_pin(id);
         save_to(&path, &history).unwrap();
@@ -818,7 +917,7 @@ mod tests {
             std::env::temp_dir().join(format!("dalbear-clipboard-big-{}", std::process::id()));
         let path = dir.join("clipboard.bin");
         let mut history = ClipboardHistory::default();
-        for i in 0..90 {
+        for i in 0..180 {
             history.push_text(&format!("{i}-{}", "x".repeat(MAX_ITEM_CHARS)), "t", i);
         }
         assert!(serde_json::to_vec(&history).unwrap().len() > MAX_PLAINTEXT_BYTES);

@@ -136,6 +136,8 @@ pub const ID_CMB_NIGHT_MODE: usize = 505;
 pub const ID_EDIT_NIGHT_LAT: usize = 506;
 pub const ID_EDIT_NIGHT_LON: usize = 507;
 pub const ID_CMB_LATE_KELVIN: usize = 508;
+pub const ID_CHK_NIGHT_FULLSCREEN: usize = 509;
+pub const ID_CHK_NIGHT_PAUSE_HOTKEY: usize = 510;
 
 pub const ID_CHK_KEEP_AWAKE: usize = 600;
 pub const ID_CHK_KEEP_DISPLAY: usize = 601;
@@ -253,6 +255,9 @@ pub struct Ui {
     lbl_night_note: HWND,
     lbl_night_note2: HWND,
     lbl_night_note3: HWND,
+    grp_night_pause: HWND,
+    pub chk_night_fullscreen: HWND,
+    pub chk_night_pause_hotkey: HWND,
 
     tools_heading: HWND,
     grp_keep_awake: HWND,
@@ -627,6 +632,19 @@ pub fn create(parent: HWND) -> Ui {
             SS_LEFT,
             hinst,
         ),
+        grp_night_pause: make_group(parent, "전체 화면·일시정지", hinst),
+        chk_night_fullscreen: make_checkbox(
+            parent,
+            "전체 화면(게임·영상)에서는 야간 색온도 일시 해제",
+            ID_CHK_NIGHT_FULLSCREEN,
+            hinst,
+        ),
+        chk_night_pause_hotkey: make_checkbox(
+            parent,
+            &night_pause_hotkey_text("Ctrl+Alt+N"),
+            ID_CHK_NIGHT_PAUSE_HOTKEY,
+            hinst,
+        ),
 
         tools_heading: make_label(parent, "도구", SS_LEFT, hinst),
         grp_keep_awake: make_group(parent, "절전·화면 꺼짐 방지", hinst),
@@ -801,6 +819,9 @@ impl Ui {
             ] {
                 set_font(label, self.fonts.small);
             }
+            set_font(self.grp_night_pause, self.fonts.group);
+            set_font(self.chk_night_fullscreen, self.fonts.body);
+            set_font(self.chk_night_pause_hotkey, self.fonts.body);
 
             set_font(self.tools_heading, self.fonts.title);
             set_font(self.grp_keep_awake, self.fonts.group);
@@ -939,6 +960,9 @@ impl Ui {
             &NIGHT_TRANSITION_OPTIONS,
             n.transition_minutes,
         );
+        set_check(self.chk_night_fullscreen, n.pause_in_fullscreen);
+        set_check(self.chk_night_pause_hotkey, n.pause_hotkey_enabled);
+        self.set_night_pause_hotkey_text(&cfg.hotkeys.night_pause.label());
 
         let k = &cfg.keep_awake;
         set_check(self.chk_keep_awake, k.enabled);
@@ -984,6 +1008,8 @@ impl Ui {
         enable_window(self.cmb_night_end, night && !sunset);
         enable_window(self.edt_night_lat, night && sunset);
         enable_window(self.edt_night_lon, night && sunset);
+        enable_window(self.chk_night_fullscreen, night);
+        enable_window(self.chk_night_pause_hotkey, night);
         let awake = cfg.keep_awake.enabled;
         enable_window(self.chk_keep_display, awake);
         enable_window(self.cmb_keep_duration, awake);
@@ -1240,6 +1266,13 @@ impl Ui {
         set_text(self.lbl_clipboard_note, &clipboard_note_text(chord_label));
     }
 
+    pub fn set_night_pause_hotkey_text(&self, chord_label: &str) {
+        set_text(
+            self.chk_night_pause_hotkey,
+            &night_pause_hotkey_text(chord_label),
+        );
+    }
+
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         let show_home = page == Page::Home;
@@ -1294,6 +1327,9 @@ impl Ui {
             self.lbl_night_note,
             self.lbl_night_note2,
             self.lbl_night_note3,
+            self.grp_night_pause,
+            self.chk_night_fullscreen,
+            self.chk_night_pause_hotkey,
         ];
         let tools_controls = [
             self.tools_heading,
@@ -1455,6 +1491,9 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.lbl_night_note, 24, 246, 352, 54, dpi);
     place_rect(ui.lbl_night_note2, 24, 302, 352, 28, dpi);
     place_rect(ui.lbl_night_note3, 24, 332, 352, 28, dpi);
+    place_rect(ui.grp_night_pause, 12, 376, 376, 66, dpi);
+    place_rect(ui.chk_night_fullscreen, 24, 396, 352, 18, dpi);
+    place_rect(ui.chk_night_pause_hotkey, 24, 420, 352, 18, dpi);
 
     // Tools page.
     place_rect(ui.tools_heading, 16, 34, 368, 20, dpi);
@@ -1556,6 +1595,10 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
         let _ = InvalidateRect(Some(ui.meter), None, false);
         let _ = InvalidateRect(Some(ui.trend), None, false);
     }
+}
+
+fn night_pause_hotkey_text(chord_label: &str) -> String {
+    format!("전역 단축키로 야간 색온도 일시 중지 ({chord_label})")
 }
 
 fn clipboard_note_text(chord_label: &str) -> String {

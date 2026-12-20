@@ -1,9 +1,12 @@
-//! Separate window for editing the two global hotkeys (manual clean and
-//! clipboard history) with direct key-chord capture.
+//! Separate window for editing the global hotkeys (manual clean, clipboard
+//! open/pause and night color pause) with direct key-chord capture.
 
 use super::*;
 use crate::app::Shared;
-use crate::config::{self, Config, DEFAULT_CLEAN_HOTKEY, DEFAULT_CLIPBOARD_HOTKEY, HotkeyChord};
+use crate::config::{
+    self, Config, DEFAULT_CLEAN_HOTKEY, DEFAULT_CLIPBOARD_HOTKEY, DEFAULT_CLIPBOARD_PAUSE_HOTKEY,
+    DEFAULT_NIGHT_PAUSE_HOTKEY, HotkeyChord,
+};
 use crate::log;
 use crate::util::wide;
 use std::sync::Arc;
@@ -29,18 +32,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 const LOGICAL_W: i32 = 400;
-const LOGICAL_H: i32 = 276;
+const LOGICAL_H: i32 = 434;
 
 const ID_BTN_CLEAN: usize = 821;
 const ID_BTN_CLEAN_RESET: usize = 822;
 const ID_BTN_CLIP: usize = 823;
 const ID_BTN_CLIP_RESET: usize = 824;
 const ID_BTN_CLOSE: usize = 825;
+const ID_BTN_CLIP_PAUSE: usize = 826;
+const ID_BTN_CLIP_PAUSE_RESET: usize = 827;
+const ID_BTN_NIGHT_PAUSE: usize = 828;
+const ID_BTN_NIGHT_PAUSE_RESET: usize = 829;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HotkeySlot {
     Clean,
     Clipboard,
+    ClipboardPause,
+    NightPause,
 }
 
 fn window_style() -> WINDOW_STYLE {
@@ -63,6 +72,14 @@ pub struct HotkeyWindow {
     btn_clip: HWND,
     btn_clip_reset: HWND,
     lbl_clip_hint: HWND,
+    lbl_clip_pause_title: HWND,
+    btn_clip_pause: HWND,
+    btn_clip_pause_reset: HWND,
+    lbl_clip_pause_hint: HWND,
+    lbl_night_pause_title: HWND,
+    btn_night_pause: HWND,
+    btn_night_pause_reset: HWND,
+    lbl_night_pause_hint: HWND,
     lbl_hint: HWND,
     btn_close: HWND,
     capturing: Option<HotkeySlot>,
@@ -86,6 +103,14 @@ impl Default for HotkeyWindow {
             btn_clip: HWND::default(),
             btn_clip_reset: HWND::default(),
             lbl_clip_hint: HWND::default(),
+            lbl_clip_pause_title: HWND::default(),
+            btn_clip_pause: HWND::default(),
+            btn_clip_pause_reset: HWND::default(),
+            lbl_clip_pause_hint: HWND::default(),
+            lbl_night_pause_title: HWND::default(),
+            btn_night_pause: HWND::default(),
+            btn_night_pause_reset: HWND::default(),
+            lbl_night_pause_hint: HWND::default(),
             lbl_hint: HWND::default(),
             btn_close: HWND::default(),
             capturing: None,
@@ -224,6 +249,26 @@ impl HotkeyWindow {
             SS_LEFT,
             hinst,
         );
+        self.lbl_clip_pause_title = make_label(parent, "클립보드 기록 일시 정지", SS_LEFT, hinst);
+        self.btn_clip_pause = make_button(parent, "Ctrl+Alt+P", ID_BTN_CLIP_PAUSE, hinst, false);
+        self.btn_clip_pause_reset =
+            make_button(parent, "초기화", ID_BTN_CLIP_PAUSE_RESET, hinst, false);
+        self.lbl_clip_pause_hint = make_label(
+            parent,
+            "클립보드 보호 창의 일시정지 단축키를 켜면 기록을 잠시 멈춥니다.",
+            SS_LEFT,
+            hinst,
+        );
+        self.lbl_night_pause_title = make_label(parent, "야간 색온도 일시 중지", SS_LEFT, hinst);
+        self.btn_night_pause = make_button(parent, "Ctrl+Alt+N", ID_BTN_NIGHT_PAUSE, hinst, false);
+        self.btn_night_pause_reset =
+            make_button(parent, "초기화", ID_BTN_NIGHT_PAUSE_RESET, hinst, false);
+        self.lbl_night_pause_hint = make_label(
+            parent,
+            "야간 탭의 단축키로 일시정지를 켜면 야간 색온도를 바로 끄고 켭니다.",
+            SS_LEFT,
+            hinst,
+        );
         self.lbl_hint = make_label(
             parent,
             "변경할 단축키 버튼을 누른 뒤 새 키 조합을 누르세요. Esc로 취소합니다.\nCtrl/Alt/Win 중 하나 이상과 영문·숫자·F1~F12 키를 사용할 수 있습니다.",
@@ -239,18 +284,34 @@ impl HotkeyWindow {
     fn apply_fonts(&self) {
         unsafe {
             set_font(self.lbl_heading, self.fonts.title);
-            set_font(self.lbl_clean_title, self.fonts.group);
-            set_font(self.lbl_clip_title, self.fonts.group);
+            for title in [
+                self.lbl_clean_title,
+                self.lbl_clip_title,
+                self.lbl_clip_pause_title,
+                self.lbl_night_pause_title,
+            ] {
+                set_font(title, self.fonts.group);
+            }
             for button in [
                 self.btn_clean,
                 self.btn_clean_reset,
                 self.btn_clip,
                 self.btn_clip_reset,
+                self.btn_clip_pause,
+                self.btn_clip_pause_reset,
+                self.btn_night_pause,
+                self.btn_night_pause_reset,
                 self.btn_close,
             ] {
                 set_font(button, self.fonts.body);
             }
-            for label in [self.lbl_clean_hint, self.lbl_clip_hint, self.lbl_hint] {
+            for label in [
+                self.lbl_clean_hint,
+                self.lbl_clip_hint,
+                self.lbl_clip_pause_hint,
+                self.lbl_night_pause_hint,
+                self.lbl_hint,
+            ] {
                 set_font(label, self.fonts.small);
             }
         }
@@ -258,16 +319,24 @@ impl HotkeyWindow {
 
     fn layout(&self) {
         place_rect(self.lbl_heading, 16, 14, 368, 20, self.dpi);
-        place_rect(self.lbl_clean_title, 24, 46, 352, 18, self.dpi);
-        place_rect(self.btn_clean, 24, 68, 210, 28, self.dpi);
-        place_rect(self.btn_clean_reset, 240, 68, 76, 28, self.dpi);
-        place_rect(self.lbl_clean_hint, 24, 100, 352, 16, self.dpi);
-        place_rect(self.lbl_clip_title, 24, 126, 352, 18, self.dpi);
-        place_rect(self.btn_clip, 24, 148, 210, 28, self.dpi);
-        place_rect(self.btn_clip_reset, 240, 148, 76, 28, self.dpi);
-        place_rect(self.lbl_clip_hint, 24, 180, 352, 16, self.dpi);
-        place_rect(self.lbl_hint, 24, 204, 352, 30, self.dpi);
-        place_rect(self.btn_close, 304, 240, 72, 26, self.dpi);
+        place_rect(self.lbl_clean_title, 24, 44, 352, 18, self.dpi);
+        place_rect(self.btn_clean, 24, 66, 210, 28, self.dpi);
+        place_rect(self.btn_clean_reset, 240, 66, 76, 28, self.dpi);
+        place_rect(self.lbl_clean_hint, 24, 98, 352, 16, self.dpi);
+        place_rect(self.lbl_clip_title, 24, 122, 352, 18, self.dpi);
+        place_rect(self.btn_clip, 24, 144, 210, 28, self.dpi);
+        place_rect(self.btn_clip_reset, 240, 144, 76, 28, self.dpi);
+        place_rect(self.lbl_clip_hint, 24, 176, 352, 16, self.dpi);
+        place_rect(self.lbl_clip_pause_title, 24, 200, 352, 18, self.dpi);
+        place_rect(self.btn_clip_pause, 24, 222, 210, 28, self.dpi);
+        place_rect(self.btn_clip_pause_reset, 240, 222, 76, 28, self.dpi);
+        place_rect(self.lbl_clip_pause_hint, 24, 254, 352, 16, self.dpi);
+        place_rect(self.lbl_night_pause_title, 24, 278, 352, 18, self.dpi);
+        place_rect(self.btn_night_pause, 24, 300, 210, 28, self.dpi);
+        place_rect(self.btn_night_pause_reset, 240, 300, 76, 28, self.dpi);
+        place_rect(self.lbl_night_pause_hint, 24, 332, 352, 16, self.dpi);
+        place_rect(self.lbl_hint, 24, 356, 352, 30, self.dpi);
+        place_rect(self.btn_close, 304, 394, 72, 26, self.dpi);
     }
 
     fn resize_and_center(&self) {
@@ -326,6 +395,8 @@ impl HotkeyWindow {
         };
         set_text(self.btn_clean, &cfg.hotkeys.clean.label());
         set_text(self.btn_clip, &cfg.hotkeys.clipboard.label());
+        set_text(self.btn_clip_pause, &cfg.hotkeys.clipboard_pause.label());
+        set_text(self.btn_night_pause, &cfg.hotkeys.night_pause.label());
     }
 
     fn restore_hints(&self) {
@@ -337,6 +408,14 @@ impl HotkeyWindow {
             self.lbl_clip_hint,
             "도구 탭의 단축키로 열기를 켜면 다른 앱 사용 중에도 동작합니다.",
         );
+        set_text(
+            self.lbl_clip_pause_hint,
+            "클립보드 보호 창의 일시정지 단축키를 켜면 기록을 잠시 멈춥니다.",
+        );
+        set_text(
+            self.lbl_night_pause_hint,
+            "야간 탭의 단축키로 일시정지를 켜면 야간 색온도를 바로 끄고 켭니다.",
+        );
     }
 
     fn cancel_capture(&mut self) {
@@ -346,33 +425,37 @@ impl HotkeyWindow {
         }
     }
 
+    fn slot_button(&self, slot: HotkeySlot) -> HWND {
+        match slot {
+            HotkeySlot::Clean => self.btn_clean,
+            HotkeySlot::Clipboard => self.btn_clip,
+            HotkeySlot::ClipboardPause => self.btn_clip_pause,
+            HotkeySlot::NightPause => self.btn_night_pause,
+        }
+    }
+
+    fn slot_hint(&self, slot: HotkeySlot) -> HWND {
+        match slot {
+            HotkeySlot::Clean => self.lbl_clean_hint,
+            HotkeySlot::Clipboard => self.lbl_clip_hint,
+            HotkeySlot::ClipboardPause => self.lbl_clip_pause_hint,
+            HotkeySlot::NightPause => self.lbl_night_pause_hint,
+        }
+    }
+
     fn begin_capture(&mut self, slot: HotkeySlot) {
         self.refresh_labels();
         self.restore_hints();
         self.capturing = Some(slot);
-        match slot {
-            HotkeySlot::Clean => {
-                set_text(self.btn_clean, "새 단축키를 누르세요...");
-                set_text(
-                    self.lbl_clean_hint,
-                    "Esc: 취소 · Ctrl/Alt/Win 중 하나 이상 + 영문·숫자·F1~F12",
-                );
-            }
-            HotkeySlot::Clipboard => {
-                set_text(self.btn_clip, "새 단축키를 누르세요...");
-                set_text(
-                    self.lbl_clip_hint,
-                    "Esc: 취소 · Ctrl/Alt/Win 중 하나 이상 + 영문·숫자·F1~F12",
-                );
-            }
-        }
+        set_text(self.slot_button(slot), "새 단축키를 누르세요...");
+        set_text(
+            self.slot_hint(slot),
+            "Esc: 취소 · Ctrl/Alt/Win 중 하나 이상 + 영문·숫자·F1~F12",
+        );
     }
 
     fn set_slot_hint(&self, slot: HotkeySlot, text: &str) {
-        match slot {
-            HotkeySlot::Clean => set_text(self.lbl_clean_hint, text),
-            HotkeySlot::Clipboard => set_text(self.lbl_clip_hint, text),
-        }
+        set_text(self.slot_hint(slot), text);
     }
 
     /// Handle Esc (close) and key capture before dialog navigation runs.
@@ -427,10 +510,7 @@ impl HotkeyWindow {
                 self.capturing = None;
                 self.refresh_labels();
                 self.restore_hints();
-                let button = match slot {
-                    HotkeySlot::Clean => self.btn_clean,
-                    HotkeySlot::Clipboard => self.btn_clip,
-                };
+                let button = self.slot_button(slot);
                 unsafe {
                     let _ = SetFocus(Some(button));
                 }
@@ -440,10 +520,7 @@ impl HotkeyWindow {
                 self.refresh_labels();
                 self.restore_hints();
                 self.show_error("단축키 변경 실패", &err);
-                let button = match slot {
-                    HotkeySlot::Clean => self.btn_clean,
-                    HotkeySlot::Clipboard => self.btn_clip,
-                };
+                let button = self.slot_button(slot);
                 unsafe {
                     let _ = SetFocus(Some(button));
                 }
@@ -455,6 +532,8 @@ impl HotkeyWindow {
         let chord = match slot {
             HotkeySlot::Clean => DEFAULT_CLEAN_HOTKEY,
             HotkeySlot::Clipboard => DEFAULT_CLIPBOARD_HOTKEY,
+            HotkeySlot::ClipboardPause => DEFAULT_CLIPBOARD_PAUSE_HOTKEY,
+            HotkeySlot::NightPause => DEFAULT_NIGHT_PAUSE_HOTKEY,
         };
         self.capturing = None;
         match self.apply_chord_change(slot, chord) {
@@ -479,24 +558,52 @@ impl HotkeyWindow {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let (other, old_chord, enabled, id) = match slot {
+        let (others, old_chord, enabled, id) = match slot {
             HotkeySlot::Clean => (
-                cfg.hotkeys.clipboard,
+                [
+                    cfg.hotkeys.clipboard,
+                    cfg.hotkeys.clipboard_pause,
+                    cfg.hotkeys.night_pause,
+                ],
                 cfg.hotkeys.clean,
                 cfg.general.hotkey_enabled,
                 crate::hotkey::HOTKEY_ID,
             ),
             HotkeySlot::Clipboard => (
-                cfg.hotkeys.clean,
+                [
+                    cfg.hotkeys.clean,
+                    cfg.hotkeys.clipboard_pause,
+                    cfg.hotkeys.night_pause,
+                ],
                 cfg.hotkeys.clipboard,
                 cfg.clipboard.open_hotkey_enabled,
                 crate::hotkey::HOTKEY_CLIPBOARD_ID,
+            ),
+            HotkeySlot::ClipboardPause => (
+                [
+                    cfg.hotkeys.clean,
+                    cfg.hotkeys.clipboard,
+                    cfg.hotkeys.night_pause,
+                ],
+                cfg.hotkeys.clipboard_pause,
+                cfg.clipboard.pause_hotkey_enabled,
+                crate::hotkey::HOTKEY_CLIPBOARD_PAUSE_ID,
+            ),
+            HotkeySlot::NightPause => (
+                [
+                    cfg.hotkeys.clean,
+                    cfg.hotkeys.clipboard,
+                    cfg.hotkeys.clipboard_pause,
+                ],
+                cfg.hotkeys.night_pause,
+                cfg.night_color.pause_hotkey_enabled,
+                crate::hotkey::HOTKEY_NIGHT_PAUSE_ID,
             ),
         };
         if chord == old_chord {
             return Ok(());
         }
-        if chord == other {
+        if others.contains(&chord) {
             return Err("다른 전역 단축키와 같은 조합입니다.".to_string());
         }
         if !chord.is_valid() {
@@ -516,6 +623,8 @@ impl HotkeyWindow {
         match slot {
             HotkeySlot::Clean => candidate.hotkeys.clean = chord,
             HotkeySlot::Clipboard => candidate.hotkeys.clipboard = chord,
+            HotkeySlot::ClipboardPause => candidate.hotkeys.clipboard_pause = chord,
+            HotkeySlot::NightPause => candidate.hotkeys.night_pause = chord,
         }
         if let Err(err) = config::save(&candidate) {
             if enabled {
@@ -546,6 +655,10 @@ impl HotkeyWindow {
             ID_BTN_CLEAN_RESET => self.reset_slot(HotkeySlot::Clean),
             ID_BTN_CLIP => self.begin_capture(HotkeySlot::Clipboard),
             ID_BTN_CLIP_RESET => self.reset_slot(HotkeySlot::Clipboard),
+            ID_BTN_CLIP_PAUSE => self.begin_capture(HotkeySlot::ClipboardPause),
+            ID_BTN_CLIP_PAUSE_RESET => self.reset_slot(HotkeySlot::ClipboardPause),
+            ID_BTN_NIGHT_PAUSE => self.begin_capture(HotkeySlot::NightPause),
+            ID_BTN_NIGHT_PAUSE_RESET => self.reset_slot(HotkeySlot::NightPause),
             ID_BTN_CLOSE => self.hide_window(),
             _ => {}
         }

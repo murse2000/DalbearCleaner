@@ -193,6 +193,8 @@ pub struct NightColorConfig {
     pub transition_minutes: u32,
     pub latitude: f64,
     pub longitude: f64,
+    pub pause_in_fullscreen: bool,
+    pub pause_hotkey_enabled: bool,
 }
 
 impl Default for NightColorConfig {
@@ -207,6 +209,8 @@ impl Default for NightColorConfig {
             transition_minutes: 60,
             latitude: 37.5665,
             longitude: 126.978,
+            pause_in_fullscreen: true,
+            pause_hotkey_enabled: false,
         }
     }
 }
@@ -238,6 +242,7 @@ pub struct ClipboardConfig {
     pub retention_days: u32,
     pub max_items: u32,
     pub open_hotkey_enabled: bool,
+    pub pause_hotkey_enabled: bool,
 }
 
 impl Default for ClipboardConfig {
@@ -247,6 +252,7 @@ impl Default for ClipboardConfig {
             retention_days: 90,
             max_items: 1000,
             open_hotkey_enabled: false,
+            pause_hotkey_enabled: false,
         }
     }
 }
@@ -277,6 +283,22 @@ pub const DEFAULT_CLIPBOARD_HOTKEY: HotkeyChord = HotkeyChord {
     key: b'V' as u32,
 };
 
+pub const DEFAULT_CLIPBOARD_PAUSE_HOTKEY: HotkeyChord = HotkeyChord {
+    ctrl: true,
+    alt: true,
+    shift: false,
+    win: false,
+    key: b'P' as u32,
+};
+
+pub const DEFAULT_NIGHT_PAUSE_HOTKEY: HotkeyChord = HotkeyChord {
+    ctrl: true,
+    alt: true,
+    shift: false,
+    win: false,
+    key: b'N' as u32,
+};
+
 impl Default for HotkeyChord {
     fn default() -> Self {
         DEFAULT_CLEAN_HOTKEY
@@ -288,6 +310,8 @@ impl Default for HotkeyChord {
 pub struct HotkeysConfig {
     pub clean: HotkeyChord,
     pub clipboard: HotkeyChord,
+    pub clipboard_pause: HotkeyChord,
+    pub night_pause: HotkeyChord,
 }
 
 impl Default for HotkeysConfig {
@@ -295,6 +319,8 @@ impl Default for HotkeysConfig {
         Self {
             clean: DEFAULT_CLEAN_HOTKEY,
             clipboard: DEFAULT_CLIPBOARD_HOTKEY,
+            clipboard_pause: DEFAULT_CLIPBOARD_PAUSE_HOTKEY,
+            night_pause: DEFAULT_NIGHT_PAUSE_HOTKEY,
         }
     }
 }
@@ -378,9 +404,19 @@ impl Config {
         if !h.clipboard.is_valid() {
             h.clipboard = DEFAULT_CLIPBOARD_HOTKEY;
         }
-        if h.clean == h.clipboard {
-            h.clean = DEFAULT_CLEAN_HOTKEY;
-            h.clipboard = DEFAULT_CLIPBOARD_HOTKEY;
+        if !h.clipboard_pause.is_valid() {
+            h.clipboard_pause = DEFAULT_CLIPBOARD_PAUSE_HOTKEY;
+        }
+        if !h.night_pause.is_valid() {
+            h.night_pause = DEFAULT_NIGHT_PAUSE_HOTKEY;
+        }
+        let chords = [h.clean, h.clipboard, h.clipboard_pause, h.night_pause];
+        let duplicate = chords
+            .iter()
+            .enumerate()
+            .any(|(i, a)| chords.iter().skip(i + 1).any(|b| a == b));
+        if duplicate {
+            *h = HotkeysConfig::default();
         }
     }
 }
@@ -576,6 +612,8 @@ mod tests {
         assert_eq!(c.night_color.schedule_mode, NightScheduleMode::Fixed);
         assert_eq!(c.night_color.latitude, 37.5665);
         assert_eq!(c.night_color.longitude, 126.978);
+        assert!(c.night_color.pause_in_fullscreen);
+        assert!(!c.night_color.pause_hotkey_enabled);
 
         let partial: Config =
             serde_json::from_str(r#"{"general":{"auto_check_updates":false}}"#).unwrap();
@@ -699,6 +737,11 @@ mod tests {
         assert_eq!(c.hotkeys.clipboard, DEFAULT_CLIPBOARD_HOTKEY);
         assert_eq!(c.hotkeys.clean.label(), "Ctrl+Alt+M");
         assert_eq!(c.hotkeys.clipboard.label(), "Ctrl+Alt+V");
+        assert_eq!(c.hotkeys.clipboard_pause.label(), "Ctrl+Alt+P");
+        assert_eq!(c.hotkeys.night_pause.label(), "Ctrl+Alt+N");
+        assert!(!c.clipboard.pause_hotkey_enabled);
+        assert!(c.night_color.pause_in_fullscreen);
+        assert!(!c.night_color.pause_hotkey_enabled);
         assert_eq!(
             HotkeyChord {
                 ctrl: true,
@@ -760,6 +803,11 @@ mod tests {
         duplicate.hotkeys.clipboard = DEFAULT_CLEAN_HOTKEY;
         duplicate.normalize();
         assert_eq!(duplicate.hotkeys, HotkeysConfig::default());
+
+        let mut duplicate_night = Config::default();
+        duplicate_night.hotkeys.night_pause = DEFAULT_CLIPBOARD_PAUSE_HOTKEY;
+        duplicate_night.normalize();
+        assert_eq!(duplicate_night.hotkeys, HotkeysConfig::default());
     }
 
     #[test]

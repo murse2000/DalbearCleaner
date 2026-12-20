@@ -61,6 +61,7 @@ pub enum TrayCommand {
     KeepAwake = 10,
     ClipboardOpen = 11,
     ClipboardPause = 12,
+    NightPause = 13,
 }
 
 impl TrayCommand {
@@ -78,6 +79,7 @@ impl TrayCommand {
             10 => Some(Self::KeepAwake),
             11 => Some(Self::ClipboardOpen),
             12 => Some(Self::ClipboardPause),
+            13 => Some(Self::NightPause),
             _ => None,
         }
     }
@@ -378,6 +380,24 @@ fn show_context_menu(app: &mut App, x: i32, y: i32, previous_foreground: HWND) {
             TrayCommand::KeepAwake as usize,
             w!("PC 절전 방지"),
         );
+        let (night_enabled, night_paused) = {
+            let cfg = app.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            (cfg.night_color.enabled, app.shared.is_night_color_paused())
+        };
+        let mut night_pause_flags = if night_paused {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        if !night_enabled {
+            night_pause_flags |= MF_GRAYED;
+        }
+        let _ = AppendMenuW(
+            menu,
+            night_pause_flags,
+            TrayCommand::NightPause as usize,
+            w!("야간 색온도 일시 중지"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         if let Some(label) = app.update_state.menu_install_label() {
             let label_w = wide(&label);
@@ -460,6 +480,7 @@ fn show_context_menu(app: &mut App, x: i32, y: i32, previous_foreground: HWND) {
             Some(TrayCommand::PurgeCache) => app.request_cache_purge(),
             Some(TrayCommand::ToggleAutoPause) => app.toggle_auto_pause(),
             Some(TrayCommand::KeepAwake) => app.toggle_keep_awake(),
+            Some(TrayCommand::NightPause) => app.toggle_night_color_pause(),
             Some(TrayCommand::ClipboardOpen) => {
                 app.open_clipboard_window_with_target(previous_foreground)
             }
@@ -563,6 +584,10 @@ mod tests {
         assert_eq!(
             TrayCommand::from_id(TrayCommand::ClipboardPause as u32),
             Some(TrayCommand::ClipboardPause)
+        );
+        assert_eq!(
+            TrayCommand::from_id(TrayCommand::NightPause as u32),
+            Some(TrayCommand::NightPause)
         );
     }
 

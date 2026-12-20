@@ -278,6 +278,37 @@ impl App {
             self.balloon("클립보드 단축키 등록 실패", &err, NIIF_ERROR);
         }
 
+        if cfg.clipboard.pause_hotkey_enabled
+            && let Err(err) =
+                crate::hotkey::register_clipboard_pause(self.hwnd, &cfg.hotkeys.clipboard_pause)
+        {
+            log::error(&format!("클립보드 일시정지 단축키 등록 실패: {err}"));
+            {
+                let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clipboard.pause_hotkey_enabled = false;
+                if let Err(save_err) = config::save(&guard) {
+                    log::warn(&format!("설정 저장 실패: {save_err}"));
+                }
+            }
+            self.balloon("클립보드 일시정지 단축키 등록 실패", &err, NIIF_ERROR);
+        }
+
+        if cfg.night_color.pause_hotkey_enabled
+            && let Err(err) =
+                crate::hotkey::register_night_pause(self.hwnd, &cfg.hotkeys.night_pause)
+        {
+            log::error(&format!("야간 일시정지 단축키 등록 실패: {err}"));
+            ui::set_check(self.ui.chk_night_pause_hotkey, false);
+            {
+                let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                guard.night_color.pause_hotkey_enabled = false;
+                if let Err(save_err) = config::save(&guard) {
+                    log::warn(&format!("설정 저장 실패: {save_err}"));
+                }
+            }
+            self.balloon("야간 일시정지 단축키 등록 실패", &err, NIIF_ERROR);
+        }
+
         if self.updated_from.is_some() {
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_INSTALLED_NOTIFY, 800, None);
@@ -588,11 +619,19 @@ impl App {
         if !confirm(self.hwnd, text, "기본값으로") {
             return;
         }
-        let (previous_hotkey, previous_clipboard_hotkey, candidate) = {
+        let (
+            previous_hotkey,
+            previous_clipboard_hotkey,
+            previous_clipboard_pause_hotkey,
+            previous_night_pause_hotkey,
+            candidate,
+        ) = {
             let guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.general.hotkey_enabled,
                 guard.clipboard.open_hotkey_enabled,
+                guard.clipboard.pause_hotkey_enabled,
+                guard.night_color.pause_hotkey_enabled,
                 restored_defaults(guard.general.run_at_startup),
             )
         };
@@ -613,9 +652,22 @@ impl App {
         {
             log::error(&format!("클립보드 단축키 해제 실패: {err}"));
         }
+        if previous_clipboard_pause_hotkey
+            && !candidate.clipboard.pause_hotkey_enabled
+            && let Err(err) = crate::hotkey::unregister_clipboard_pause(self.hwnd)
+        {
+            log::error(&format!("클립보드 일시정지 단축키 해제 실패: {err}"));
+        }
+        if previous_night_pause_hotkey
+            && !candidate.night_color.pause_hotkey_enabled
+            && let Err(err) = crate::hotkey::unregister_night_pause(self.hwnd)
+        {
+            log::error(&format!("야간 일시정지 단축키 해제 실패: {err}"));
+        }
         if !candidate.night_color.enabled {
             self.shared.restore_night_color();
         }
+        self.shared.set_night_color_paused(false);
         self.shared.set_clipboard_paused(false);
         self.ui.apply_config(&candidate);
         self.ui.apply_enabled(&candidate, self.cleaning);
@@ -768,6 +820,60 @@ impl App {
         self.set_clipboard_paused(next);
     }
 
+    pub fn toggle_clipboard_pause_hotkey(&mut self) {
+        if self.config_snapshot().clipboard.enabled {
+            self.toggle_clipboard_pause();
+        }
+    }
+
+    pub fn toggle_night_color_pause(&mut self) {
+        if !self.config_snapshot().night_color.enabled {
+            return;
+        }
+        let next = !self.shared.is_night_color_paused();
+        self.shared.set_night_color_paused(next);
+        log::info(if next {
+            "야간 색온도 일시 중지"
+        } else {
+            "야간 색온도 재개"
+        });
+    }
+
+    fn set_night_pause_hotkey_enabled(&mut self, want: bool) {
+        let chord = self.config_snapshot().hotkeys.night_pause;
+        if want {
+            if let Err(err) = crate::hotkey::register_night_pause(self.hwnd, &chord) {
+                log::error(&format!("야간 일시정지 단축키 등록 실패: {err}"));
+                ui::set_check(self.ui.chk_night_pause_hotkey, false);
+                self.balloon("야간 일시정지 단축키 등록 실패", &err, NIIF_ERROR);
+                return;
+            }
+            if !self.update_config(|c| c.night_color.pause_hotkey_enabled = true)
+                && let Err(err) = crate::hotkey::unregister_night_pause(self.hwnd)
+            {
+                log::error(&format!("야간 일시정지 단축키 해제 실패: {err}"));
+            }
+        } else {
+            if let Err(err) = crate::hotkey::unregister_night_pause(self.hwnd) {
+                log::error(&format!("야간 일시정지 단축키 해제 실패: {err}"));
+            }
+            if !self.update_config(|c| c.night_color.pause_hotkey_enabled = false)
+                && let Err(err) = crate::hotkey::register_night_pause(self.hwnd, &chord)
+            {
+                log::error(&format!("야간 일시정지 단축키 재등록 실패: {err}"));
+                ui::set_check(self.ui.chk_night_pause_hotkey, false);
+                {
+                    let mut guard = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.night_color.pause_hotkey_enabled = false;
+                    if let Err(save_err) = config::save(&guard) {
+                        log::warn(&format!("설정 저장 실패: {save_err}"));
+                    }
+                }
+                self.balloon("야간 일시정지 단축키 재등록 실패", &err, NIIF_ERROR);
+            }
+        }
+    }
+
     pub fn open_clipboard_window(&mut self) {
         self.clipboard_window.open();
     }
@@ -783,6 +889,8 @@ impl App {
     fn on_hotkey_sync(&mut self) {
         let cfg = self.config_snapshot();
         self.ui.set_clipboard_note(&cfg.hotkeys.clipboard.label());
+        self.ui
+            .set_night_pause_hotkey_text(&cfg.hotkeys.night_pause.label());
     }
 
     fn set_clipboard_hotkey_enabled(&mut self, want: bool) {
@@ -876,15 +984,29 @@ impl App {
             }
             self.shared.clipboard_ignore_seq.store(0, Ordering::SeqCst);
         }
+        enum CapturedPayload {
+            Text(String),
+            Files(Vec<String>),
+            Image(crate::clipboard_history::ClipboardImage),
+        }
         let payload = match clipboard::read(self.hwnd) {
             ReadOutcome::Payload(ClipboardPayload::Text(text)) => {
                 if clipboard_history::is_sensitive_text(&text) {
                     log::info("민감한 숫자 패턴이 포함된 클립보드 내용은 기록하지 않음");
                     return;
                 }
-                ClipboardPayload::Text(text)
+                CapturedPayload::Text(text)
             }
-            ReadOutcome::Payload(ClipboardPayload::Files(files)) => ClipboardPayload::Files(files),
+            ReadOutcome::Payload(ClipboardPayload::Files(files)) => CapturedPayload::Files(files),
+            ReadOutcome::Payload(ClipboardPayload::Image(dib)) => {
+                match crate::clipboard_image::dib_to_png_image(&dib) {
+                    Ok(image) => CapturedPayload::Image(image),
+                    Err(err) => {
+                        log::warn(&format!("클립보드 이미지 기록 건너뜀: {err}"));
+                        return;
+                    }
+                }
+            }
             ReadOutcome::Empty => return,
             ReadOutcome::Excluded => {
                 log::info("제외된 클립보드 내용은 기록하지 않음");
@@ -900,8 +1022,9 @@ impl App {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let added = match payload {
-                ClipboardPayload::Text(text) => guard.push_text(&text, &time, now),
-                ClipboardPayload::Files(files) => guard.push_files(&files, &time, now),
+                CapturedPayload::Text(text) => guard.push_text(&text, &time, now),
+                CapturedPayload::Files(files) => guard.push_files(&files, &time, now),
+                CapturedPayload::Image(image) => guard.push_image(image, &time, now),
             };
             if !added {
                 return;
@@ -1213,8 +1336,21 @@ impl App {
                 if code == BN_CLICKED {
                     let v = ui::is_checked(self.ui.chk_night_enabled);
                     if self.update_config(|c| c.night_color.enabled = v) && !v {
+                        self.shared.set_night_color_paused(false);
                         self.shared.restore_night_color();
                     }
+                }
+            }
+            ui::ID_CHK_NIGHT_FULLSCREEN => {
+                if code == BN_CLICKED {
+                    let v = ui::is_checked(self.ui.chk_night_fullscreen);
+                    self.update_config(|c| c.night_color.pause_in_fullscreen = v);
+                }
+            }
+            ui::ID_CHK_NIGHT_PAUSE_HOTKEY => {
+                if code == BN_CLICKED {
+                    let want = ui::is_checked(self.ui.chk_night_pause_hotkey);
+                    self.set_night_pause_hotkey_enabled(want);
                 }
             }
             ui::ID_CMB_NIGHT_KELVIN => {

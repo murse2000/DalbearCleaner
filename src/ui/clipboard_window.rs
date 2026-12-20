@@ -3,24 +3,26 @@
 
 use super::*;
 use crate::app::Shared;
-use crate::clipboard_history::{self, ClipItem, ClipboardHistory};
+use crate::clipboard_history::{self, ClipItem, ClipKind, ClipboardHistory};
 use crate::log;
 use crate::util::wide;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC, HGDIOBJ, SetBkColor, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    CreateCompatibleDC, CreateSolidBrush, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DeleteDC, DeleteObject, DrawTextW, FillRect, HALFTONE, HBRUSH, HDC, HGDIOBJ, InvalidateRect,
+    SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt,
+    TRANSPARENT,
 };
-use windows::Win32::System::SystemServices::SS_LEFT;
+use windows::Win32::System::SystemServices::{SS_LEFT, SS_OWNERDRAW};
 use windows::Win32::UI::Controls::{
-    EM_SETCUEBANNER, EM_SETSEL, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH,
-    LVCFMT_LEFT, LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
-    LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVN_ITEMCHANGED,
-    LVNI_SELECTED, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, NM_DBLCLK, NMHDR, WC_LISTVIEWW,
+    DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETSEL, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT,
+    LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
+    LVN_ITEMCHANGED, LVNI_SELECTED, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_DBLCLK, NMHDR, ODT_STATIC, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
@@ -32,9 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TranslateAcceleratorW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_NCCREATE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_NCCREATE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -61,6 +63,7 @@ const ID_BTN_COPY: usize = 804;
 const ID_BTN_PIN: usize = 805;
 const ID_BTN_DELETE: usize = 806;
 const ID_BTN_CLEAR: usize = 807;
+const ID_IMG_PREVIEW: usize = 808;
 
 const CMD_PASTE: usize = 900;
 const CMD_CLOSE: usize = 901;
@@ -83,6 +86,10 @@ pub struct ClipboardWindow {
     list: HWND,
     lbl_status: HWND,
     lbl_preview: HWND,
+    img_preview: HWND,
+    preview_bitmap: Option<crate::clipboard_image::ImageBitmap>,
+    preview_image_id: Option<u64>,
+    preview_info: String,
     btn_paste: HWND,
     btn_copy: HWND,
     btn_pin: HWND,
@@ -108,6 +115,10 @@ impl Default for ClipboardWindow {
             list: HWND::default(),
             lbl_status: HWND::default(),
             lbl_preview: HWND::default(),
+            img_preview: HWND::default(),
+            preview_bitmap: None,
+            preview_image_id: None,
+            preview_info: String::new(),
             btn_paste: HWND::default(),
             btn_copy: HWND::default(),
             btn_pin: HWND::default(),
@@ -270,6 +281,23 @@ impl ClipboardWindow {
         self.list = create_clipboard_list(parent, hinst, self.dpi);
         self.lbl_status = make_label(parent, "", SS_LEFT, hinst);
         self.lbl_preview = make_label(parent, "", SS_LEFT, hinst);
+        self.img_preview = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_CHILD | WINDOW_STYLE(SS_OWNERDRAW.0),
+                0,
+                0,
+                0,
+                0,
+                Some(parent),
+                Some(HMENU(ID_IMG_PREVIEW as *mut c_void)),
+                Some(hinst),
+                None,
+            )
+        }
+        .unwrap_or_default();
         self.btn_paste = make_button(parent, "붙여넣기", ID_BTN_PASTE, hinst, false);
         self.btn_copy = make_button(parent, "복사", ID_BTN_COPY, hinst, false);
         self.btn_pin = make_button(parent, "고정", ID_BTN_PIN, hinst, false);
@@ -293,6 +321,7 @@ impl ClipboardWindow {
             set_font(self.list, self.fonts.body);
             set_font(self.lbl_status, self.fonts.small);
             set_font(self.lbl_preview, self.fonts.body);
+            set_font(self.img_preview, self.fonts.body);
             set_font(self.btn_paste, self.fonts.body);
             set_font(self.btn_copy, self.fonts.body);
             set_font(self.btn_pin, self.fonts.body);
@@ -377,8 +406,12 @@ impl ClipboardWindow {
             }
             self.haccel = HACCEL::default();
         }
+        self.preview_bitmap = None;
+        self.preview_image_id = None;
+        self.preview_info.clear();
         self.hwnd = HWND::default();
         self.visible_ids.clear();
+        self.refreshing = false;
     }
 
     fn layout(&self) {
@@ -386,6 +419,7 @@ impl ClipboardWindow {
         place_rect(self.lbl_status, 12, 40, 376, 14, self.dpi);
         place_rect(self.list, 12, 58, 376, 268, self.dpi);
         place_rect(self.lbl_preview, 12, 332, 376, 46, self.dpi);
+        place_rect(self.img_preview, 12, 332, 376, 46, self.dpi);
         place_rect(self.btn_paste, 12, 386, 100, 26, self.dpi);
         place_rect(self.btn_copy, 116, 386, 76, 26, self.dpi);
         place_rect(self.btn_pin, 196, 386, 64, 26, self.dpi);
@@ -427,7 +461,7 @@ impl ClipboardWindow {
         self.visible_ids.get(index).copied()
     }
 
-    fn select_row(&self, index: usize) {
+    fn select_row(&mut self, index: usize) {
         if self.list.0.is_null() || index >= self.visible_ids.len() {
             return;
         }
@@ -574,23 +608,29 @@ impl ClipboardWindow {
         self.refreshing = false;
     }
 
-    fn update_preview(&self) {
-        let Some(shared) = &self.shared else {
-            return;
-        };
-        let Some(id) = self.selected_id() else {
-            set_text(self.lbl_preview, "");
-            set_text(self.btn_pin, "고정");
-            return;
-        };
-        let item = shared
-            .clipboard_history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .item(id)
-            .cloned();
+    fn update_preview(&mut self) {
+        let item = self.selected_item();
         match item {
+            Some(item) if item.kind == ClipKind::Image => {
+                self.prepare_image_preview(&item);
+                set_text(self.lbl_preview, "");
+                show_control(self.lbl_preview, false);
+                show_control(self.img_preview, true);
+                unsafe {
+                    let _ = InvalidateRect(Some(self.img_preview), None, true);
+                }
+                set_text(
+                    self.btn_pin,
+                    if item.pinned {
+                        "고정 해제"
+                    } else {
+                        "고정"
+                    },
+                );
+            }
             Some(item) => {
+                show_control(self.img_preview, false);
+                show_control(self.lbl_preview, true);
                 set_text(self.lbl_preview, &clipboard_history::detail_text(&item));
                 set_text(
                     self.btn_pin,
@@ -602,10 +642,104 @@ impl ClipboardWindow {
                 );
             }
             None => {
+                show_control(self.img_preview, false);
+                show_control(self.lbl_preview, true);
                 set_text(self.lbl_preview, "");
                 set_text(self.btn_pin, "고정");
             }
         }
+    }
+
+    fn prepare_image_preview(&mut self, item: &ClipItem) {
+        if self.preview_image_id == Some(item.id) {
+            return;
+        }
+        self.preview_bitmap = None;
+        self.preview_image_id = Some(item.id);
+        let Some(image) = item.image.as_ref() else {
+            self.preview_info = "이미지 데이터가 없습니다".to_string();
+            return;
+        };
+        match crate::clipboard_image::preview_bitmap_from_base64(&image.png_base64) {
+            Ok(bitmap) => {
+                self.preview_info = format!(
+                    "이미지 {}×{} · {}",
+                    bitmap.width,
+                    bitmap.height,
+                    crate::clipboard_image::format_image_size(image.bytes)
+                );
+                self.preview_bitmap = Some(bitmap);
+            }
+            Err(err) => {
+                log::warn(&format!("클립보드 이미지 미리보기 실패: {err}"));
+                self.preview_info = "이미지를 표시하지 못했습니다".to_string();
+            }
+        }
+    }
+
+    fn on_draw_item(&mut self, lparam: LPARAM) -> bool {
+        let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+        if dis.CtlType != ODT_STATIC || dis.CtlID as usize != ID_IMG_PREVIEW {
+            return false;
+        }
+        unsafe {
+            let hdc = dis.hDC;
+            FillRect(hdc, &dis.rcItem, self.bg_brush);
+            let mut text_left = dis.rcItem.left + 4;
+            if let Some(bitmap) = &self.preview_bitmap
+                && bitmap.width > 0
+                && bitmap.height > 0
+            {
+                let max_w = 84;
+                let max_h = (dis.rcItem.bottom - dis.rcItem.top - 4).max(1);
+                let scale_w = (bitmap.width as i32 * max_h / bitmap.height as i32).clamp(1, max_w);
+                let scale_h =
+                    (bitmap.height as i32 * scale_w / bitmap.width as i32).clamp(1, max_h);
+                let dst_x = dis.rcItem.left + 2;
+                let dst_y = dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top) - scale_h) / 2;
+                let mem = CreateCompatibleDC(Some(hdc));
+                if !mem.0.is_null() {
+                    let old = SelectObject(mem, HGDIOBJ(bitmap.hbitmap.0));
+                    let _ = SetStretchBltMode(hdc, HALFTONE);
+                    let _ = StretchBlt(
+                        hdc,
+                        dst_x,
+                        dst_y,
+                        scale_w,
+                        scale_h,
+                        Some(mem),
+                        0,
+                        0,
+                        bitmap.width as i32,
+                        bitmap.height as i32,
+                        SRCCOPY,
+                    );
+                    SelectObject(mem, old);
+                    let _ = DeleteDC(mem);
+                }
+                text_left = dst_x + scale_w + 8;
+            }
+            if !self.preview_info.is_empty() {
+                let mut text: Vec<u16> = self.preview_info.encode_utf16().collect();
+                let mut rc = RECT {
+                    left: text_left,
+                    top: dis.rcItem.top,
+                    right: dis.rcItem.right - 4,
+                    bottom: dis.rcItem.bottom,
+                };
+                let old_font = SelectObject(hdc, HGDIOBJ(self.fonts.body.0));
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COLOR_TEXT);
+                DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(hdc, old_font);
+            }
+        }
+        true
     }
 
     fn selected_item(&self) -> Option<ClipItem> {
@@ -620,7 +754,15 @@ impl ClipboardWindow {
     }
 
     fn write_item_to_clipboard(&mut self, item: &ClipItem) -> bool {
-        match crate::clipboard::write_item(self.hwnd, item.kind, &item.text, &item.files) {
+        let written = if item.kind == ClipKind::Image {
+            match item.image.as_ref() {
+                Some(image) => crate::clipboard_image::write_image_to_clipboard(self.hwnd, image),
+                None => Err("이미지 데이터가 없습니다".to_string()),
+            }
+        } else {
+            crate::clipboard::write_item(self.hwnd, item.kind, &item.text, &item.files)
+        };
+        match written {
             Ok(seq) => {
                 if let Some(shared) = &self.shared {
                     shared.clipboard_ignore_seq.store(seq, Ordering::SeqCst);
@@ -955,6 +1097,10 @@ pub(super) unsafe extern "system" fn clipboard_wndproc(
             WM_COMMAND => {
                 cw.on_command(wparam);
                 LRESULT(0)
+            }
+            WM_DRAWITEM => {
+                cw.on_draw_item(lparam);
+                LRESULT(1)
             }
             WM_NOTIFY => {
                 cw.on_notify(lparam);

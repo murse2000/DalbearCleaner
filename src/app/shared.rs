@@ -50,6 +50,7 @@ pub struct Shared {
     pub autostart_busy: AtomicBool,
     pub auto_clean_paused: AtomicBool,
     pub clipboard_paused: AtomicBool,
+    pub night_color_paused: AtomicBool,
     /// Clipboard sequence number written by this app; matching updates are ignored.
     pub clipboard_ignore_seq: AtomicU32,
     /// Debounced background writer for `clipboard.bin`.
@@ -82,6 +83,7 @@ impl Shared {
             autostart_busy: AtomicBool::new(false),
             auto_clean_paused: AtomicBool::new(false),
             clipboard_paused: AtomicBool::new(false),
+            night_color_paused: AtomicBool::new(false),
             clipboard_ignore_seq: AtomicU32::new(0),
             clipboard_saver: Mutex::new(None),
             clipboard_save_error: Mutex::new(None),
@@ -212,6 +214,14 @@ impl Shared {
 
     pub fn set_clipboard_paused(&self, paused: bool) {
         self.clipboard_paused.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_night_color_paused(&self) -> bool {
+        self.night_color_paused.load(Ordering::SeqCst)
+    }
+
+    pub fn set_night_color_paused(&self, paused: bool) {
+        self.night_color_paused.store(paused, Ordering::SeqCst);
     }
 
     /// Start the debounced background writer for clipboard history.

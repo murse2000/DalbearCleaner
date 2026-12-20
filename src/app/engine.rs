@@ -43,12 +43,18 @@ impl NightColorRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .night_color
             .clone();
-        let target = crate::night_color::quantized_target_kelvin_for(
-            &cfg,
-            now_minutes,
-            date,
-            utc_offset_minutes,
-        );
+        let fullscreen_pause =
+            cfg.enabled && cfg.pause_in_fullscreen && scheduler::is_fullscreen_foreground();
+        let target = if shared.is_night_color_paused() || fullscreen_pause {
+            None
+        } else {
+            crate::night_color::quantized_target_kelvin_for(
+                &cfg,
+                now_minutes,
+                date,
+                utc_offset_minutes,
+            )
+        };
         match target {
             Some(kelvin) => {
                 let due = (!gamma.is_active() && !self.error_logged)

@@ -3,6 +3,7 @@ pub mod autostart;
 pub mod cleaner;
 pub mod clipboard;
 pub mod clipboard_history;
+pub mod clipboard_image;
 pub mod config;
 pub mod history;
 pub mod hotkey;

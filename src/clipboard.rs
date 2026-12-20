@@ -11,7 +11,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY, VK_CONTROL, VK_V,
@@ -27,6 +27,7 @@ const OPEN_RETRY_MS: u64 = 8;
 pub enum ClipboardPayload {
     Text(String),
     Files(Vec<String>),
+    Image(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +70,14 @@ fn hdrop_format() -> u32 {
     CF_HDROP.0 as u32
 }
 
+fn dib_format() -> u32 {
+    CF_DIB.0 as u32
+}
+
+fn dibv5_format() -> u32 {
+    CF_DIBV5.0 as u32
+}
+
 /// Read the current clipboard payload. Passwords and other content excluded by
 /// password managers or Windows clipboard history are reported as `Excluded`.
 pub fn read(hwnd: HWND) -> ReadOutcome {
@@ -89,6 +98,12 @@ pub fn read(hwnd: HWND) -> ReadOutcome {
         if !files.is_empty() {
             return ReadOutcome::Payload(ClipboardPayload::Files(files));
         }
+    }
+    if (unsafe { IsClipboardFormatAvailable(dib_format()) }.is_ok()
+        || unsafe { IsClipboardFormatAvailable(dibv5_format()) }.is_ok())
+        && let Some(dib) = read_dib()
+    {
+        return ReadOutcome::Payload(ClipboardPayload::Image(dib));
     }
     ReadOutcome::Empty
 }
@@ -166,6 +181,30 @@ fn read_files() -> Vec<String> {
         }
     }
     files
+}
+
+fn read_dib() -> Option<Vec<u8>> {
+    for format in [dib_format(), dibv5_format()] {
+        if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+            continue;
+        }
+        let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+            continue;
+        };
+        if handle.0.is_null() {
+            continue;
+        }
+        let size = unsafe { GlobalSize(HGLOBAL(handle.0)) };
+        if size == 0 || size > crate::clipboard_image::MAX_CAPTURE_DIB_BYTES {
+            continue;
+        }
+        if let Some(bytes) = with_global_bytes(HANDLE(handle.0), |b| b.to_vec())
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 fn with_global_bytes<T>(handle: HANDLE, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
@@ -265,6 +304,31 @@ pub fn write_files(hwnd: HWND, files: &[String]) -> Result<u32, String> {
     Ok(unsafe { GetClipboardSequenceNumber() })
 }
 
+pub fn write_dib(hwnd: HWND, dib: &[u8]) -> Result<u32, String> {
+    if dib.len() < 40 {
+        return Err("DIB 데이터가 너무 짧습니다".to_string());
+    }
+    let guard =
+        ClipboardGuard::open(hwnd).ok_or_else(|| "클립보드를 열지 못했습니다".to_string())?;
+    unsafe {
+        EmptyClipboard().map_err(|e| format!("클립보드 비우기 실패: {e}"))?;
+        let hglobal = alloc_global(dib.len())?;
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            free_global(hglobal);
+            return Err("클립보드 메모리 잠금 실패".to_string());
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+        let _ = GlobalUnlock(hglobal);
+        if let Err(err) = SetClipboardData(dib_format(), Some(HANDLE(hglobal.0))) {
+            free_global(hglobal);
+            return Err(format!("클립보드 이미지 쓰기 실패: {err}"));
+        }
+    }
+    drop(guard);
+    Ok(unsafe { GetClipboardSequenceNumber() })
+}
+
 pub fn write_item(hwnd: HWND, kind: ClipKind, text: &str, files: &[String]) -> Result<u32, String> {
     if kind == ClipKind::Files {
         write_files(hwnd, files)
@@ -321,5 +385,7 @@ mod tests {
     fn formats_are_the_standard_clipboard_ids() {
         assert_eq!(unicode_text_format(), 13);
         assert_eq!(hdrop_format(), 15);
+        assert_eq!(dib_format(), 8);
+        assert_eq!(dibv5_format(), 17);
     }
 }

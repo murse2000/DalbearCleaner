@@ -81,6 +81,22 @@ unsafe extern "system" fn main_wndproc(
                 if clipboard_hotkey && let Err(err) = crate::hotkey::unregister_clipboard(hwnd) {
                     log::warn(&format!("클립보드 단축키 해제 실패: {err}"));
                 }
+                let (clipboard_pause_hotkey, night_pause_hotkey) = {
+                    let cfg = app.shared.config.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        cfg.clipboard.pause_hotkey_enabled,
+                        cfg.night_color.pause_hotkey_enabled,
+                    )
+                };
+                if clipboard_pause_hotkey
+                    && let Err(err) = crate::hotkey::unregister_clipboard_pause(hwnd)
+                {
+                    log::warn(&format!("클립보드 일시정지 단축키 해제 실패: {err}"));
+                }
+                if night_pause_hotkey && let Err(err) = crate::hotkey::unregister_night_pause(hwnd)
+                {
+                    log::warn(&format!("야간 일시정지 단축키 해제 실패: {err}"));
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -151,6 +167,10 @@ unsafe extern "system" fn main_wndproc(
                     && !scheduler::is_fullscreen_foreground()
                 {
                     app.open_clipboard_window();
+                } else if id == crate::hotkey::HOTKEY_CLIPBOARD_PAUSE_ID {
+                    app.toggle_clipboard_pause_hotkey();
+                } else if id == crate::hotkey::HOTKEY_NIGHT_PAUSE_ID {
+                    app.toggle_night_color_pause();
                 }
                 LRESULT(0)
             }
