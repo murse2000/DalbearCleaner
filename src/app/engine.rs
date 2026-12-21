@@ -16,11 +16,12 @@ const NIGHT_COLOR_REFRESH_SECS: u64 = 10;
 const NIGHT_COLOR_RETRY_SECS: u64 = 5;
 
 /// Decide whether the active night-color target should be (re)applied now.
-/// System events force an immediate refresh, failures retry sooner, and normal
-/// operation periodically re-applies as a fallback if the OS resets gamma.
+/// System events force an immediate refresh, a mismatched display ramp (for
+/// example after the OS reset gamma) re-applies on the next tick, failures
+/// retry sooner, and normal operation still periodically re-applies as a fallback.
 fn night_apply_due(
     refresh: bool,
-    gamma_active: bool,
+    ramp_ok: bool,
     error_logged: bool,
     target_matches: bool,
     elapsed: Option<Duration>,
@@ -31,7 +32,7 @@ fn night_apply_due(
     if error_logged {
         return elapsed.is_none_or(|t| t >= Duration::from_secs(NIGHT_COLOR_RETRY_SECS));
     }
-    if !target_matches || !gamma_active {
+    if !target_matches || !ramp_ok {
         return true;
     }
     elapsed.is_none_or(|t| t >= Duration::from_secs(NIGHT_COLOR_REFRESH_SECS))
@@ -86,9 +87,12 @@ impl NightColorRuntime {
         };
         match target {
             Some(kelvin) => {
+                // Verify the hardware ramp each tick so gamma resets caused by
+                // missed power/session events still recover within one second.
+                let ramp_ok = gamma.is_active() && gamma.has_kelvin(kelvin as f64);
                 let due = night_apply_due(
                     refresh,
-                    gamma.is_active(),
+                    ramp_ok,
                     self.error_logged,
                     self.target == Some(kelvin),
                     self.last_apply.map(|t| t.elapsed()),
@@ -216,8 +220,8 @@ fn engine_loop(shared: Arc<Shared>) {
                 || cfg.auto_clean.interval_enabled
                 || cfg.auto_clean.cache_purge_enabled;
             if !shared.is_auto_paused() && auto_relevant {
-                let fullscreen =
-                    cfg.auto_clean.skip_fullscreen && scheduler::is_fullscreen_foreground();
+                let fullscreen = cfg.auto_clean.skip_fullscreen
+                    && (scheduler::is_fullscreen_foreground() || scheduler::is_presentation_mode());
                 let action = scheduler::evaluate(
                     &cfg.auto_clean,
                     &metrics,

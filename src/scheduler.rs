@@ -122,16 +122,12 @@ pub fn is_ignored_shell_class(class: &str) -> bool {
     )
 }
 
-/// QUNS states that indicate an exclusive/fullscreen session on their own.
-/// `QUNS_BUSY` is excluded on purpose: Windows also returns it whenever any
-/// fullscreen window is visible on the primary monitor, even while a window on
-/// another monitor is foreground. Those cases are decided from the foreground
-/// window geometry instead.
-fn notification_state_forces_fullscreen(
-    state: windows::Win32::UI::Shell::QUERY_USER_NOTIFICATION_STATE,
-) -> bool {
-    use windows::Win32::UI::Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
-    state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+/// True when Windows Presentation Settings are applied system-wide.
+/// Kept separate from foreground fullscreen detection so a global presentation
+/// state never disables night color while working in another window.
+pub fn is_presentation_mode() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_PRESENTATION_MODE, SHQueryUserNotificationState};
+    unsafe { SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_PRESENTATION_MODE) }
 }
 
 /// True when the foreground window covers its monitor as a fullscreen app.
@@ -146,26 +142,21 @@ pub fn is_fullscreen_geometry(
     rect_covers_monitor(win, monitor) && !(zoomed && has_caption)
 }
 
-/// Heuristic: a game, video or presentation is currently full screen in the
-/// foreground window.
+/// Heuristic: the foreground window is a fullscreen game, video or
+/// presentation. Only the actual foreground window is considered, never global
+/// notification states that remain set for a fullscreen window on another
+/// monitor or in the background.
 pub fn is_fullscreen_foreground() -> bool {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows::Win32::UI::Shell::SHQueryUserNotificationState;
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsZoomed,
         WS_CAPTION,
     };
 
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState()
-            && notification_state_forces_fullscreen(state)
-        {
-            return true;
-        }
-
         let foreground = GetForegroundWindow();
         if foreground.0.is_null() {
             return false;
@@ -476,11 +467,6 @@ mod tests {
 
     #[test]
     fn fullscreen_geometry_helpers() {
-        use windows::Win32::UI::Shell::{
-            QUNS_ACCEPTS_NOTIFICATIONS, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-            QUNS_RUNNING_D3D_FULL_SCREEN,
-        };
-
         assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
         assert!(rect_covers_monitor(
             (-10, -10, 1930, 1090),
@@ -510,15 +496,5 @@ mod tests {
         assert!(is_ignored_shell_class("Progman"));
         assert!(is_ignored_shell_class("Shell_TrayWnd"));
         assert!(!is_ignored_shell_class("UnityWndClass"));
-        // QUNS_BUSY is a global state that stays set for a fullscreen window on
-        // another monitor, so it must not force fullscreen by itself.
-        assert!(!notification_state_forces_fullscreen(QUNS_BUSY));
-        assert!(!notification_state_forces_fullscreen(
-            QUNS_ACCEPTS_NOTIFICATIONS
-        ));
-        assert!(notification_state_forces_fullscreen(
-            QUNS_RUNNING_D3D_FULL_SCREEN
-        ));
-        assert!(notification_state_forces_fullscreen(QUNS_PRESENTATION_MODE));
     }
 }

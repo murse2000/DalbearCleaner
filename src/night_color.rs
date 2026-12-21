@@ -332,6 +332,17 @@ pub fn gamma_ramp(kelvin: f64) -> GammaRamp {
     ramp
 }
 
+/// Maximum per-entry difference tolerated when reading back a driver's ramp.
+const RAMP_TOLERANCE: u16 = 2;
+
+/// Compare a driver-reported ramp with the expected ramp within rounding tolerance.
+pub fn ramp_matches(current: &GammaRamp, expected: &GammaRamp, tolerance: u16) -> bool {
+    current
+        .iter()
+        .zip(expected.iter())
+        .all(|(actual, wanted)| actual.abs_diff(*wanted) <= tolerance)
+}
+
 /// Owns the original display ramps captured on first use so they can be restored.
 #[derive(Default)]
 pub struct GammaController {
@@ -369,6 +380,37 @@ impl GammaController {
         }
         self.active = true;
         Ok(())
+    }
+
+    /// True when every modified display that is currently readable still shows
+    /// the ramp for `kelvin`, and no newly attached display is missing a ramp.
+    /// Unreadable (powered-off) displays are skipped until they come back.
+    pub fn has_kelvin(&self, kelvin: f64) -> bool {
+        if !self.active || self.originals.is_empty() {
+            return false;
+        }
+        let expected = gamma_ramp(kelvin);
+        let present = monitor_devices();
+        let mut readable = 0usize;
+        for (device, _) in &self.originals {
+            if !present.contains(device) {
+                continue;
+            }
+            let Some(current) = with_monitor_dc(device, get_device_ramp).flatten() else {
+                continue;
+            };
+            readable += 1;
+            if !ramp_matches(&current, &expected, RAMP_TOLERANCE) {
+                return false;
+            }
+        }
+        if present
+            .iter()
+            .any(|device| !self.originals.iter().any(|(known, _)| known == device))
+        {
+            return false;
+        }
+        readable > 0
     }
 
     /// Restore only displays that this controller modified to their captured ramp.
@@ -703,6 +745,19 @@ mod tests {
     fn gamma_controller_starts_inactive() {
         let controller = GammaController::default();
         assert!(!controller.is_active());
+        assert!(!controller.has_kelvin(3400.0));
+    }
+
+    #[test]
+    fn ramp_matches_allows_small_driver_rounding_only() {
+        let expected = gamma_ramp(3400.0);
+        assert!(ramp_matches(&expected, &expected, RAMP_TOLERANCE));
+        let mut rounded = expected;
+        rounded[128] = rounded[128].saturating_add(RAMP_TOLERANCE);
+        assert!(ramp_matches(&rounded, &expected, RAMP_TOLERANCE));
+        let mut drifted = expected;
+        drifted[128] = drifted[128].saturating_add(RAMP_TOLERANCE + 1);
+        assert!(!ramp_matches(&drifted, &expected, RAMP_TOLERANCE));
     }
 
     #[test]
