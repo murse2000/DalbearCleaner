@@ -182,14 +182,14 @@ CI(`.github/workflows/ci.yml`)는 `main` push와 pull request에서 `cargo fmt -
 
 ## 릴리스
 
-1. `Cargo.toml`의 `version`을 올립니다(예: `0.8.0`).
-2. 변경 사항을 커밋하고 `v0.8.0` 형식의 태그를 푸시합니다.
+1. `Cargo.toml`의 `version`을 올립니다(예: `0.9.0`).
+2. 변경 사항을 커밋하고 `v0.9.0` 형식의 태그를 푸시합니다.
 3. GitHub Actions(`.github/workflows/release.yml`)가 태그와 `Cargo.toml` 버전 일치를 검증(`tools/check-release-tag.ps1`)한 뒤 `windows-latest`에서 `cargo test --locked` → `cargo build --release --locked`를 실행하고, `tools/release-notes.ps1`로 이전 태그 이후 커밋을 요약한 `release-notes.md`를 만들어 `DalbearCleaner.exe`와 `DalbearCleaner.exe.sha256`을 첨부한 GitHub Release를 `--notes-file`로 생성합니다. 특정 태그의 릴리스 노트를 직접 쓰려면 `docs/releases/vX.Y.Z.md`를 커밋해 두면 스크립트가 자동 요약 대신 사용합니다.
 4. 태그 푸시 전후로 `ci.yml`의 fmt/clippy/test 검증도 통과해야 합니다.
 
 ```powershell
-git tag v0.8.0
-git push origin v0.8.0
+git tag v0.9.0
+git push origin v0.9.0
 ```
 
-- 릴리스 노트만 미리 확인하려면 `./tools/release-notes.ps1 -Tag v0.8.0 -OutFile release-notes.md`를 실행합니다. 스크립트는 커밋 접두사(`feat`/`fix`/`perf`/`refactor`)로 `새 기능`/`수정`/`개선`/`기타` 섹션을 만들고 `chore(release): bump version` 커밋은 제외하며 끝에 이전 태그 대비 `전체 변경` 링크를 붙입니다.
+- 릴리스 노트만 미리 확인하려면 `./tools/release-notes.ps1 -Tag v0.9.0 -OutFile release-notes.md`를 실행합니다. 스크립트는 커밋 접두사(`feat`/`fix`/`perf`/`refactor`)로 `새 기능`/`수정`/`개선`/`기타` 섹션을 만들고 `chore(release): bump version` 커밋은 제외하며 끝에 이전 태그 대비 `전체 변경` 링크를 붙입니다.
