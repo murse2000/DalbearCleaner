@@ -64,6 +64,7 @@ unsafe extern "system" fn main_wndproc(
                 app.shared.restore_night_color();
                 crate::keep_awake::release();
                 app.shared.shutdown_clipboard_saver();
+                app.unregister_power_notifications();
                 let _ = RemoveClipboardFormatListener(hwnd);
                 app.clipboard_window.destroy();
                 app.hotkey_window.destroy();
@@ -231,6 +232,20 @@ unsafe extern "system" fn main_wndproc(
                 app.on_setting_change();
                 LRESULT(0)
             }
+            WM_POWERBROADCAST => {
+                app.on_power_broadcast(wparam, lparam);
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                app.shared.request_night_color_refresh();
+                LRESULT(0)
+            }
+            WM_WTSSESSION_CHANGE => {
+                if wparam.0 as u32 == WTS_SESSION_UNLOCK {
+                    app.shared.request_night_color_refresh();
+                }
+                LRESULT(0)
+            }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
@@ -238,6 +253,7 @@ unsafe extern "system" fn main_wndproc(
                     app.shared.restore_night_color();
                     crate::keep_awake::release();
                     app.shared.shutdown_clipboard_saver();
+                    app.unregister_power_notifications();
                     let _ = RemoveClipboardFormatListener(hwnd);
                     app.clipboard_window.destroy();
                     app.hotkey_window.destroy();
@@ -379,6 +395,7 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
 
     unsafe {
         (*app_ptr).shared.shutdown_clipboard_saver();
+        (*app_ptr).unregister_power_notifications();
         (*app_ptr).clipboard_window.destroy();
         (*app_ptr).hotkey_window.destroy();
         (*app_ptr).protect_window.destroy();

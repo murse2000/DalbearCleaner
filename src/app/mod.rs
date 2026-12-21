@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     FillRect, HBRUSH, HDC, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -42,20 +42,33 @@ use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
+    UnregisterPowerSettingNotification,
+};
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::SystemServices::{
+    GUID_CONSOLE_DISPLAY_STATE, GUID_SESSION_DISPLAY_STATUS,
+};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_BUTTON};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{NIIF_ERROR, NIIF_INFO, NOTIFY_ICON_INFOTIP_FLAGS, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, CBN_SELCHANGE, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EN_KILLFOCUS, GWLP_USERDATA, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, IDC_ARROW, IDYES, IsDialogMessageW, KillTimer, LoadCursorW, LoadIconW,
-    MB_ICONQUESTION, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL, WM_QUERYENDSESSION,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW,
+    BN_CLICKED, CBN_SELCHANGE, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW, EN_KILLFOCUS,
+    GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDYES,
+    IsDialogMessageW, KillTimer, LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_YESNO, MSG,
+    MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND,
+    PBT_POWERSETTINGCHANGE, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_NCCREATE, WM_NEXTDLGCTL,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASS_STYLES, WNDCLASSEXW, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -151,6 +164,8 @@ pub struct App {
     protect_window: ui::ClipboardProtectWindow,
     log_window: ui::LogWindow,
     clipboard_save_error_at: Option<Instant>,
+    power_notify: Vec<HPOWERNOTIFY>,
+    session_notify: bool,
 }
 
 impl App {
@@ -191,6 +206,8 @@ impl App {
             protect_window: ui::ClipboardProtectWindow::default(),
             log_window: ui::LogWindow::default(),
             clipboard_save_error_at: None,
+            power_notify: Vec::new(),
+            session_notify: false,
         }
     }
 
@@ -207,6 +224,7 @@ impl App {
 
         self.show_request_msg = unsafe { RegisterWindowMessageW(SHOW_WINDOW_MESSAGE) };
         self.taskbar_created_msg = unsafe { RegisterWindowMessageW(TASKBAR_CREATED_MESSAGE) };
+        self.register_power_notifications();
 
         self.tray = Tray::new(self.hwnd);
         let initial_tip = tray::format_tooltip_with_pause(
@@ -948,6 +966,56 @@ impl App {
             if dark != theme::is_dark() {
                 self.apply_theme(dark);
             }
+        }
+    }
+
+    fn register_power_notifications(&mut self) {
+        let recipient = HANDLE(self.hwnd.0);
+        for setting in [GUID_CONSOLE_DISPLAY_STATE, GUID_SESSION_DISPLAY_STATUS] {
+            match unsafe {
+                RegisterPowerSettingNotification(recipient, &setting, DEVICE_NOTIFY_WINDOW_HANDLE)
+            } {
+                Ok(handle) => self.power_notify.push(handle),
+                Err(err) => log::warn(&format!("디스플레이 전원 알림 등록 실패: {err}")),
+            }
+        }
+        match unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) } {
+            Ok(()) => self.session_notify = true,
+            Err(err) => log::warn(&format!("세션 알림 등록 실패: {err}")),
+        }
+    }
+
+    pub(super) fn unregister_power_notifications(&mut self) {
+        for handle in self.power_notify.drain(..) {
+            let _ = unsafe { UnregisterPowerSettingNotification(handle) };
+        }
+        if self.session_notify {
+            self.session_notify = false;
+            let _ = unsafe { WTSUnRegisterSessionNotification(self.hwnd) };
+        }
+    }
+
+    pub(super) fn on_power_broadcast(&mut self, wparam: WPARAM, lparam: LPARAM) {
+        let event = wparam.0 as u32;
+        if matches!(
+            event,
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
+        ) {
+            self.shared.request_night_color_refresh();
+            return;
+        }
+        if event != PBT_POWERSETTINGCHANGE || lparam.0 == 0 {
+            return;
+        }
+        let setting = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
+        if setting.DataLength == 0 {
+            return;
+        }
+        let is_display = setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE
+            || setting.PowerSetting == GUID_SESSION_DISPLAY_STATUS;
+        // Console/session display state: 0 = off, 1 = on, 2 = dimmed.
+        if is_display && setting.Data[0] == 1 {
+            self.shared.request_night_color_refresh();
         }
     }
 

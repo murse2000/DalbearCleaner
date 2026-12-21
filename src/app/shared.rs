@@ -51,6 +51,8 @@ pub struct Shared {
     pub auto_clean_paused: AtomicBool,
     pub clipboard_paused: AtomicBool,
     pub night_color_paused: AtomicBool,
+    /// Set when resume/unlock/display events ask the engine to re-apply gamma.
+    night_color_refresh: AtomicBool,
     /// Clipboard sequence number written by this app; matching updates are ignored.
     pub clipboard_ignore_seq: AtomicU32,
     /// Debounced background writer for `clipboard.bin`.
@@ -84,6 +86,7 @@ impl Shared {
             auto_clean_paused: AtomicBool::new(false),
             clipboard_paused: AtomicBool::new(false),
             night_color_paused: AtomicBool::new(false),
+            night_color_refresh: AtomicBool::new(false),
             clipboard_ignore_seq: AtomicU32::new(0),
             clipboard_saver: Mutex::new(None),
             clipboard_save_error: Mutex::new(None),
@@ -222,6 +225,17 @@ impl Shared {
 
     pub fn set_night_color_paused(&self, paused: bool) {
         self.night_color_paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Ask the engine to re-apply the active night-color ramp promptly.
+    pub fn request_night_color_refresh(&self) {
+        self.night_color_refresh.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Consume a pending night-color refresh request.
+    pub fn take_night_color_refresh(&self) -> bool {
+        self.night_color_refresh.swap(false, Ordering::SeqCst)
     }
 
     /// Start the debounced background writer for clipboard history.
@@ -661,5 +675,15 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_active()
         );
+    }
+
+    #[test]
+    fn night_color_refresh_is_coalesced_and_consumed_once() {
+        let shared = Shared::new(Config::default());
+        assert!(!shared.take_night_color_refresh());
+        shared.request_night_color_refresh();
+        shared.request_night_color_refresh();
+        assert!(shared.take_night_color_refresh());
+        assert!(!shared.take_night_color_refresh());
     }
 }

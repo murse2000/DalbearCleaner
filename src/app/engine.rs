@@ -12,10 +12,36 @@ pub(super) fn spawn_engine(shared: Arc<Shared>) {
     }
 }
 
+const NIGHT_COLOR_REFRESH_SECS: u64 = 10;
+const NIGHT_COLOR_RETRY_SECS: u64 = 5;
+
+/// Decide whether the active night-color target should be (re)applied now.
+/// System events force an immediate refresh, failures retry sooner, and normal
+/// operation periodically re-applies as a fallback if the OS resets gamma.
+fn night_apply_due(
+    refresh: bool,
+    gamma_active: bool,
+    error_logged: bool,
+    target_matches: bool,
+    elapsed: Option<Duration>,
+) -> bool {
+    if refresh {
+        return true;
+    }
+    if error_logged {
+        return elapsed.is_none_or(|t| t >= Duration::from_secs(NIGHT_COLOR_RETRY_SECS));
+    }
+    if !target_matches || !gamma_active {
+        return true;
+    }
+    elapsed.is_none_or(|t| t >= Duration::from_secs(NIGHT_COLOR_REFRESH_SECS))
+}
+
 struct NightColorRuntime {
     target: Option<u32>,
     last_apply: Option<Instant>,
     error_logged: bool,
+    fullscreen_paused: bool,
 }
 
 impl NightColorRuntime {
@@ -24,6 +50,7 @@ impl NightColorRuntime {
             target: None,
             last_apply: None,
             error_logged: false,
+            fullscreen_paused: false,
         }
     }
 
@@ -34,6 +61,7 @@ impl NightColorRuntime {
         date: crate::night_color::LocalDate,
         utc_offset_minutes: i32,
     ) {
+        let refresh = shared.take_night_color_refresh();
         let mut gamma = shared.night_color.lock().unwrap_or_else(|e| e.into_inner());
         // Read the freshest config while holding the gamma lock so a UI disable
         // commit cannot be overwritten by a stale snapshot.
@@ -43,9 +71,10 @@ impl NightColorRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .night_color
             .clone();
+        let user_paused = shared.is_night_color_paused();
         let fullscreen_pause =
             cfg.enabled && cfg.pause_in_fullscreen && scheduler::is_fullscreen_foreground();
-        let target = if shared.is_night_color_paused() || fullscreen_pause {
+        let target = if user_paused || fullscreen_pause {
             None
         } else {
             crate::night_color::quantized_target_kelvin_for(
@@ -57,11 +86,13 @@ impl NightColorRuntime {
         };
         match target {
             Some(kelvin) => {
-                let due = (!gamma.is_active() && !self.error_logged)
-                    || self.target != Some(kelvin)
-                    || self
-                        .last_apply
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                let due = night_apply_due(
+                    refresh,
+                    gamma.is_active(),
+                    self.error_logged,
+                    self.target == Some(kelvin),
+                    self.last_apply.map(|t| t.elapsed()),
+                );
                 if !due {
                     return;
                 }
@@ -70,28 +101,45 @@ impl NightColorRuntime {
                     self.target = None;
                     self.last_apply = None;
                     self.error_logged = false;
+                    self.fullscreen_paused = false;
                     return;
                 }
                 match gamma.apply_kelvin(kelvin as f64) {
                     Ok(()) => {
                         if self.error_logged {
                             log::info("야간 색온도 적용 재개");
+                        } else if self.fullscreen_paused {
+                            log::info("전체 화면 해제로 야간 색온도 재적용");
                         }
                         self.error_logged = false;
+                        self.fullscreen_paused = false;
+                        self.target = Some(kelvin);
+                        self.last_apply = Some(Instant::now());
                     }
                     Err(err) => {
                         if !self.error_logged {
                             log::warn(&format!("야간 색온도 적용 실패: {err}"));
                             self.error_logged = true;
                         }
+                        // Leave the failed target unapplied so it retries shortly.
+                        self.last_apply = Some(Instant::now());
                     }
                 }
-                self.target = Some(kelvin);
-                self.last_apply = Some(Instant::now());
             }
             None => {
-                if gamma.is_active() || self.target.is_some() {
+                let was_active = gamma.is_active() || self.target.is_some();
+                if was_active {
                     gamma.restore();
+                }
+                if fullscreen_pause && !user_paused {
+                    if was_active {
+                        if !self.fullscreen_paused {
+                            log::info("전체 화면 감지로 야간 색온도 일시 해제");
+                        }
+                        self.fullscreen_paused = true;
+                    }
+                } else {
+                    self.fullscreen_paused = false;
                 }
                 self.target = None;
                 self.last_apply = None;
@@ -415,4 +463,74 @@ fn fail_install(shared: &Shared, message: String) {
         .unwrap_or_else(|e| e.into_inner()) = UpdateState::Failed { message };
     shared.update_busy.store(false, Ordering::SeqCst);
     post_to_ui(shared, WM_APP_UPDATE, 2, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn night_apply_due_handles_refresh_target_changes_and_periodic_sync() {
+        assert!(night_apply_due(
+            true,
+            true,
+            false,
+            true,
+            Some(Duration::ZERO)
+        ));
+        assert!(night_apply_due(
+            false,
+            true,
+            false,
+            false,
+            Some(Duration::ZERO)
+        ));
+        assert!(night_apply_due(
+            false,
+            false,
+            false,
+            true,
+            Some(Duration::ZERO)
+        ));
+        assert!(night_apply_due(false, true, false, true, None));
+        assert!(!night_apply_due(
+            false,
+            true,
+            false,
+            true,
+            Some(Duration::from_secs(NIGHT_COLOR_REFRESH_SECS - 1))
+        ));
+        assert!(night_apply_due(
+            false,
+            true,
+            false,
+            true,
+            Some(Duration::from_secs(NIGHT_COLOR_REFRESH_SECS))
+        ));
+    }
+
+    #[test]
+    fn night_apply_due_retries_failures_sooner() {
+        assert!(!night_apply_due(
+            false,
+            true,
+            true,
+            true,
+            Some(Duration::from_secs(NIGHT_COLOR_RETRY_SECS - 1))
+        ));
+        assert!(night_apply_due(
+            false,
+            true,
+            true,
+            true,
+            Some(Duration::from_secs(NIGHT_COLOR_RETRY_SECS))
+        ));
+        assert!(night_apply_due(
+            true,
+            false,
+            true,
+            false,
+            Some(Duration::ZERO)
+        ));
+    }
 }
