@@ -110,7 +110,10 @@ pub fn rect_covers_monitor(win: (i32, i32, i32, i32), monitor: (i32, i32, i32, i
     win.0 <= monitor.0 && win.1 <= monitor.1 && win.2 >= monitor.2 && win.3 >= monitor.3
 }
 
-/// Shell/desktop window classes that must never count as a full-screen app.
+/// Shell/desktop/overlay window classes that must never count as a
+/// full-screen app. This includes the Windows 11 task switcher/task view host
+/// (`XamlExplorerHostIslandWindow`), which is a normal monitor-sized window
+/// while Win+Tab/Alt+Tab is open even though no fullscreen app is running.
 pub fn is_ignored_shell_class(class: &str) -> bool {
     matches!(
         class,
@@ -119,6 +122,14 @@ pub fn is_ignored_shell_class(class: &str) -> bool {
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "MultitaskingViewFrame"
+            | "TaskSwitcherWnd"
+            | "Wnd_StartFeed"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "ApplicationManager_DesktopShellWindow"
+            | "ScreenClippingHost"
+            | "CEF-OSC-WIDGET"
     )
 }
 
@@ -495,6 +506,11 @@ mod tests {
         ));
         assert!(is_ignored_shell_class("Progman"));
         assert!(is_ignored_shell_class("Shell_TrayWnd"));
+        assert!(is_ignored_shell_class("XamlExplorerHostIslandWindow"));
+        assert!(is_ignored_shell_class("MultitaskingViewFrame"));
+        assert!(is_ignored_shell_class("TaskSwitcherWnd"));
+        assert!(is_ignored_shell_class("CEF-OSC-WIDGET"));
         assert!(!is_ignored_shell_class("UnityWndClass"));
+        assert!(!is_ignored_shell_class("Chrome_WidgetWin_1"));
     }
 }
