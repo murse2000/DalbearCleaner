@@ -141,6 +141,23 @@ pub fn is_presentation_mode() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|state| state == QUNS_PRESENTATION_MODE) }
 }
 
+fn quns_state_is_exclusive_game(
+    state: windows::Win32::UI::Shell::QUERY_USER_NOTIFICATION_STATE,
+) -> bool {
+    use windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN;
+    state == QUNS_RUNNING_D3D_FULL_SCREEN
+}
+
+/// True only for an exclusive-mode Direct3D fullscreen game.
+/// Browser/video fullscreen windows and maximized apps are normal desktop
+/// windows; pausing night color for them would toggle the color temperature
+/// whenever focus moves between monitors. Exclusive D3D state is also global
+/// for the running game, so switching focus does not flap it.
+pub fn is_exclusive_fullscreen_game() -> bool {
+    use windows::Win32::UI::Shell::SHQueryUserNotificationState;
+    unsafe { SHQueryUserNotificationState().is_ok_and(quns_state_is_exclusive_game) }
+}
+
 /// True when the foreground window covers its monitor as a fullscreen app.
 /// A maximized captioned window is not counted even when a hidden taskbar lets
 /// its window rectangle reach the monitor edges.
@@ -512,5 +529,16 @@ mod tests {
         assert!(is_ignored_shell_class("CEF-OSC-WIDGET"));
         assert!(!is_ignored_shell_class("UnityWndClass"));
         assert!(!is_ignored_shell_class("Chrome_WidgetWin_1"));
+
+        use windows::Win32::UI::Shell::{
+            QUNS_ACCEPTS_NOTIFICATIONS, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+        };
+        // Only exclusive D3D games pause night color; browser/video fullscreen
+        // (QUNS_BUSY) and presentation mode must not toggle it.
+        assert!(quns_state_is_exclusive_game(QUNS_RUNNING_D3D_FULL_SCREEN));
+        assert!(!quns_state_is_exclusive_game(QUNS_BUSY));
+        assert!(!quns_state_is_exclusive_game(QUNS_PRESENTATION_MODE));
+        assert!(!quns_state_is_exclusive_game(QUNS_ACCEPTS_NOTIFICATIONS));
     }
 }

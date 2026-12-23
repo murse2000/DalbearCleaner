@@ -662,7 +662,7 @@ pub fn create(parent: HWND) -> Ui {
         grp_night_pause: make_group(parent, "전체 화면·일시정지", hinst),
         chk_night_fullscreen: make_checkbox(
             parent,
-            "전체 화면(게임·영상)에서는 야간 색온도 일시 해제",
+            "전체 화면 게임에서는 야간 색온도 일시 해제",
             ID_CHK_NIGHT_FULLSCREEN,
             hinst,
         ),

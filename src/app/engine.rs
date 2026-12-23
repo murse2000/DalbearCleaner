@@ -74,7 +74,7 @@ impl NightColorRuntime {
             .clone();
         let user_paused = shared.is_night_color_paused();
         let fullscreen_pause =
-            cfg.enabled && cfg.pause_in_fullscreen && scheduler::is_fullscreen_foreground();
+            cfg.enabled && cfg.pause_in_fullscreen && scheduler::is_exclusive_fullscreen_game();
         let target = if user_paused || fullscreen_pause {
             None
         } else {
@@ -113,7 +113,7 @@ impl NightColorRuntime {
                         if self.error_logged {
                             log::info("야간 색온도 적용 재개");
                         } else if self.fullscreen_paused {
-                            log::info("전체 화면 해제로 야간 색온도 재적용");
+                            log::info("전체 화면 게임 종료로 야간 색온도 재적용");
                         }
                         self.error_logged = false;
                         self.fullscreen_paused = false;
@@ -138,7 +138,7 @@ impl NightColorRuntime {
                 if fullscreen_pause && !user_paused {
                     if was_active {
                         if !self.fullscreen_paused {
-                            log::info("전체 화면 감지로 야간 색온도 일시 해제");
+                            log::info("전체 화면 게임 감지로 야간 색온도 일시 해제");
                         }
                         self.fullscreen_paused = true;
                     }
