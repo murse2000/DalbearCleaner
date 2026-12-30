@@ -17,6 +17,8 @@ pub enum CleanAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerState {
+    pressure: [Option<(u32, u64)>; 3],
+    last_sample: Option<u64>,
     pub start_secs: u64,
     pub last_clean_secs: Option<u64>,
     pub last_usage_clean_secs: Option<u64>,
@@ -26,6 +28,8 @@ pub struct SchedulerState {
 impl SchedulerState {
     pub fn new(start_secs: u64) -> Self {
         Self {
+            pressure: [None; 3],
+            last_sample: None,
             start_secs,
             last_clean_secs: None,
             last_usage_clean_secs: None,
@@ -33,8 +37,55 @@ impl SchedulerState {
         }
     }
 
+    pub fn reset_pressure(&mut self) {
+        self.pressure = [None; 3];
+        self.last_sample = None;
+    }
+
+    fn sustained(&mut self, cfg: &AutoCleanConfig, m: &Metrics, now: u64) -> bool {
+        if self
+            .last_sample
+            .is_some_and(|t| now.abs_diff(t) > 2 || now < t)
+        {
+            self.reset_pressure();
+        }
+        self.last_sample = Some(now);
+        let readings = [
+            (
+                cfg.physical_percent_enabled,
+                cfg.physical_percent,
+                m.phys_pct(),
+            ),
+            (
+                cfg.pagefile_percent_enabled,
+                cfg.pagefile_percent,
+                m.commit_pct(),
+            ),
+            (
+                cfg.working_set_percent_enabled,
+                cfg.working_set_percent,
+                m.ws_pct(),
+            ),
+        ];
+        let mut due = false;
+        for (slot, (enabled, limit, value)) in self.pressure.iter_mut().zip(readings) {
+            if !enabled || value <= limit as f64 {
+                *slot = None;
+                continue;
+            }
+            let (previous, since) = slot.get_or_insert((limit, now));
+            if *previous != limit {
+                *slot = Some((limit, now));
+                continue;
+            }
+            due |= now.saturating_sub(*since) >= 5;
+        }
+        due
+    }
+
     /// Any full clean (manual or automatic) resets the interval and usage cooldown.
     pub fn on_full_clean(&mut self, now_secs: u64) {
+        self.reset_pressure();
         self.last_clean_secs = Some(now_secs);
         self.last_usage_clean_secs = Some(now_secs);
     }
@@ -44,6 +95,7 @@ impl SchedulerState {
     }
 
     pub fn on_cache_purge(&mut self, now_secs: u64) {
+        self.reset_pressure();
         self.last_cache_purge_secs = Some(now_secs);
     }
 }
@@ -60,11 +112,12 @@ pub fn evaluate(
     cfg: &AutoCleanConfig,
     m: &Metrics,
     now_secs: u64,
-    st: &SchedulerState,
+    st: &mut SchedulerState,
     fullscreen: bool,
     any_targets: bool,
 ) -> CleanAction {
     if fullscreen && cfg.skip_fullscreen {
+        st.reset_pressure();
         return CleanAction::None;
     }
 
@@ -82,13 +135,11 @@ pub fn evaluate(
     }
 
     if !any_targets {
+        st.reset_pressure();
         return CleanAction::None;
     }
 
-    let usage_trigger = (cfg.physical_percent_enabled
-        && m.phys_pct() > cfg.physical_percent as f64)
-        || (cfg.pagefile_percent_enabled && m.commit_pct() > cfg.pagefile_percent as f64)
-        || (cfg.working_set_percent_enabled && m.ws_pct() > cfg.working_set_percent as f64);
+    let usage_trigger = st.sustained(cfg, m, now_secs);
 
     if usage_trigger && cooldown_ok(st.last_usage_clean_secs, now_secs, USAGE_COOLDOWN_SECS) {
         return CleanAction::Full;
@@ -255,12 +306,36 @@ mod tests {
     }
 
     #[test]
+    fn spikes_dips_fullscreen_and_sample_gaps_reset_pressure() {
+        let mut cfg = base_cfg();
+        cfg.physical_percent_enabled = true;
+        cfg.physical_percent = 80;
+        let mut st = SchedulerState::new(0);
+        for t in (0..14).chain(20..=25) {
+            let m = Metrics {
+                total_phys: 100,
+                avail_phys: if t == 4 { 20 } else { 5 },
+                ..Default::default()
+            };
+            let action = evaluate(&cfg, &m, t, &mut st, t == 9, true);
+            assert_eq!(
+                action,
+                if t == 25 {
+                    CleanAction::Full
+                } else {
+                    CleanAction::None
+                }
+            );
+        }
+    }
+
+    #[test]
     fn defaults_do_nothing() {
         let cfg = base_cfg();
         let m = metrics(99.0, 99.0, 8000, 100);
-        let st = SchedulerState::new(0);
+        let mut st = SchedulerState::new(0);
         assert_eq!(
-            evaluate(&cfg, &m, 10_000, &st, false, true),
+            evaluate(&cfg, &m, 10_000, &mut st, false, true),
             CleanAction::None
         );
     }
@@ -281,8 +356,17 @@ mod tests {
             ws_total: 0,
             cached_bytes: 0,
         };
-        let st = SchedulerState::new(0);
-        assert_eq!(evaluate(&cfg, &m, 10, &st, false, true), CleanAction::Full);
+        let mut st = SchedulerState::new(0);
+        for t in 5..10 {
+            assert_eq!(
+                evaluate(&cfg, &m, t, &mut st, false, true),
+                CleanAction::None
+            );
+        }
+        assert_eq!(
+            evaluate(&cfg, &m, 10, &mut st, false, true),
+            CleanAction::Full
+        );
 
         // Exactly 90% is not "over 90%".
         let m90 = Metrics {
@@ -290,7 +374,7 @@ mod tests {
             ..m
         };
         assert_eq!(
-            evaluate(&cfg, &m90, 10, &st, false, true),
+            evaluate(&cfg, &m90, 10, &mut st, false, true),
             CleanAction::None
         );
     }
@@ -306,13 +390,19 @@ mod tests {
             ws_total: 0,
             cached_bytes: 0,
         };
-        let st = SchedulerState::new(0);
+        let mut st = SchedulerState::new(0);
 
         let mut cfg = base_cfg();
         cfg.pagefile_percent_enabled = true;
         cfg.pagefile_percent = 85;
+        for t in 5..10 {
+            assert_eq!(
+                evaluate(&cfg, &base, t, &mut st, false, true),
+                CleanAction::None
+            );
+        }
         assert_eq!(
-            evaluate(&cfg, &base, 10, &st, false, true),
+            evaluate(&cfg, &base, 10, &mut st, false, true),
             CleanAction::Full
         );
 
@@ -323,7 +413,16 @@ mod tests {
             ws_total: total * 81 / 100,
             ..base
         };
-        assert_eq!(evaluate(&cfg, &m, 10, &st, false, true), CleanAction::Full);
+        for t in 5..10 {
+            assert_eq!(
+                evaluate(&cfg, &m, t, &mut st, false, true),
+                CleanAction::None
+            );
+        }
+        assert_eq!(
+            evaluate(&cfg, &m, 10, &mut st, false, true),
+            CleanAction::Full
+        );
     }
 
     #[test]
@@ -341,10 +440,31 @@ mod tests {
             cached_bytes: 0,
         };
         let mut st = SchedulerState::new(0);
-        assert_eq!(evaluate(&cfg, &m, 100, &st, false, true), CleanAction::Full);
+        for t in 95..100 {
+            assert_eq!(
+                evaluate(&cfg, &m, t, &mut st, false, true),
+                CleanAction::None
+            );
+        }
+        assert_eq!(
+            evaluate(&cfg, &m, 100, &mut st, false, true),
+            CleanAction::Full
+        );
         st.on_full_clean(100);
-        assert_eq!(evaluate(&cfg, &m, 399, &st, false, true), CleanAction::None);
-        assert_eq!(evaluate(&cfg, &m, 400, &st, false, true), CleanAction::Full);
+        for t in 390..399 {
+            assert_eq!(
+                evaluate(&cfg, &m, t, &mut st, false, true),
+                CleanAction::None
+            );
+        }
+        assert_eq!(
+            evaluate(&cfg, &m, 399, &mut st, false, true),
+            CleanAction::None
+        );
+        assert_eq!(
+            evaluate(&cfg, &m, 400, &mut st, false, true),
+            CleanAction::Full
+        );
     }
 
     #[test]
@@ -354,19 +474,31 @@ mod tests {
         cfg.interval_minutes = 5;
         let m = metrics(10.0, 10.0, 0, 8000);
         let mut st = SchedulerState::new(100);
-        assert_eq!(evaluate(&cfg, &m, 399, &st, false, true), CleanAction::None);
-        assert_eq!(evaluate(&cfg, &m, 400, &st, false, true), CleanAction::Full);
-        st.on_full_clean(400);
-        assert_eq!(evaluate(&cfg, &m, 699, &st, false, true), CleanAction::None);
-        assert_eq!(evaluate(&cfg, &m, 700, &st, false, true), CleanAction::Full);
-        // A manual clean also resets the interval baseline.
-        st.on_manual_clean(750);
         assert_eq!(
-            evaluate(&cfg, &m, 1049, &st, false, true),
+            evaluate(&cfg, &m, 399, &mut st, false, true),
             CleanAction::None
         );
         assert_eq!(
-            evaluate(&cfg, &m, 1050, &st, false, true),
+            evaluate(&cfg, &m, 400, &mut st, false, true),
+            CleanAction::Full
+        );
+        st.on_full_clean(400);
+        assert_eq!(
+            evaluate(&cfg, &m, 699, &mut st, false, true),
+            CleanAction::None
+        );
+        assert_eq!(
+            evaluate(&cfg, &m, 700, &mut st, false, true),
+            CleanAction::Full
+        );
+        // A manual clean also resets the interval baseline.
+        st.on_manual_clean(750);
+        assert_eq!(
+            evaluate(&cfg, &m, 1049, &mut st, false, true),
+            CleanAction::None
+        );
+        assert_eq!(
+            evaluate(&cfg, &m, 1050, &mut st, false, true),
             CleanAction::Full
         );
     }
@@ -390,26 +522,26 @@ mod tests {
 
         // Only cache condition met -> no purge.
         assert_eq!(
-            evaluate(&cfg, &make(2000, 4096), 10, &st, false, true),
+            evaluate(&cfg, &make(2000, 4096), 10, &mut st, false, true),
             CleanAction::None
         );
         // Only free condition met -> no purge.
         assert_eq!(
-            evaluate(&cfg, &make(1023, 1000), 10, &st, false, true),
+            evaluate(&cfg, &make(1023, 1000), 10, &mut st, false, true),
             CleanAction::None
         );
         // Both met -> purge, even when no clean targets are enabled.
         assert_eq!(
-            evaluate(&cfg, &make(1024, 4095), 10, &st, false, false),
+            evaluate(&cfg, &make(1024, 4095), 10, &mut st, false, false),
             CleanAction::CachePurge
         );
         st.on_cache_purge(10);
         assert_eq!(
-            evaluate(&cfg, &make(2000, 1000), 69, &st, false, true),
+            evaluate(&cfg, &make(2000, 1000), 69, &mut st, false, true),
             CleanAction::None
         );
         assert_eq!(
-            evaluate(&cfg, &make(2000, 1000), 70, &st, false, true),
+            evaluate(&cfg, &make(2000, 1000), 70, &mut st, false, true),
             CleanAction::CachePurge
         );
     }
@@ -431,9 +563,9 @@ mod tests {
             ws_total: 0,
             cached_bytes: 2048 * MIB,
         };
-        let st = SchedulerState::new(0);
+        let mut st = SchedulerState::new(0);
         assert_eq!(
-            evaluate(&cfg, &m, 10, &st, false, true),
+            evaluate(&cfg, &m, 10, &mut st, false, true),
             CleanAction::CachePurge
         );
     }
@@ -457,15 +589,15 @@ mod tests {
             ws_total: 0,
             cached_bytes: 2048 * MIB,
         };
-        let st = SchedulerState::new(0);
+        let mut st = SchedulerState::new(0);
         assert_eq!(
-            evaluate(&cfg, &m, 10_000, &st, true, true),
+            evaluate(&cfg, &m, 10_000, &mut st, true, true),
             CleanAction::None
         );
 
         cfg.skip_fullscreen = false;
         assert_eq!(
-            evaluate(&cfg, &m, 10_000, &st, true, true),
+            evaluate(&cfg, &m, 10_000, &mut st, true, true),
             CleanAction::CachePurge
         );
     }
@@ -486,9 +618,9 @@ mod tests {
             ws_total: 0,
             cached_bytes: 0,
         };
-        let st = SchedulerState::new(0);
+        let mut st = SchedulerState::new(0);
         assert_eq!(
-            evaluate(&cfg, &m, 10_000, &st, false, false),
+            evaluate(&cfg, &m, 10_000, &mut st, false, false),
             CleanAction::None
         );
     }

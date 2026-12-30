@@ -123,6 +123,7 @@ mod tests {
     fn manual_clean_balloon_lists_failed_targets() {
         let ok = CleanReport {
             kind: CleanKind::Full,
+            available_before: 0,
             freed_bytes: 128 * MIB,
             duration_ms: 1,
             succeeded: vec!["워킹 셋"],
@@ -143,6 +144,7 @@ mod tests {
 
         let cache_ok = CleanReport {
             kind: CleanKind::CachePurge,
+            available_before: 0,
             freed_bytes: 512 * 1024,
             duration_ms: 1,
             succeeded: vec!["스탠바이 목록(캐시)"],
@@ -175,6 +177,7 @@ mod tests {
     fn formats_last_report_for_manual_and_automatic_results() {
         let report = CleanReport {
             kind: CleanKind::Full,
+            available_before: 0,
             freed_bytes: 128 * MIB,
             duration_ms: 10,
             succeeded: vec!["워킹 셋"],
@@ -199,6 +202,7 @@ mod tests {
         );
 
         let failed = CleanReport {
+            available_before: 0,
             freed_bytes: 0,
             succeeded: vec![],
             failed: vec!["파일 캐시"],

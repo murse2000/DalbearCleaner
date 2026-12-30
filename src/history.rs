@@ -31,6 +31,8 @@ pub struct CleanRecord {
     pub time: String,
     pub manual: bool,
     pub kind: RecordKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_30s: Option<i64>,
     pub freed_bytes: u64,
     pub duration_ms: u64,
     pub succeeded: Vec<String>,
@@ -67,6 +69,7 @@ pub fn record_from_report(report: &CleanReport, manual: bool, time: String) -> C
         time,
         manual,
         kind: RecordKind::from(report.kind),
+        delta_30s: None,
         freed_bytes: report.freed_bytes,
         duration_ms: report.duration_ms,
         succeeded: report.succeeded.iter().map(|s| (*s).to_string()).collect(),
@@ -85,6 +88,14 @@ pub fn row_cells(record: &CleanRecord) -> [String; 4] {
         format!("성공 {}개", record.succeeded.len())
     } else {
         format!("실패: {}", record.failed.join(", "))
+    };
+    let details = match record.delta_30s {
+        Some(delta) => format!(
+            "30초 {}{} · {details}",
+            if delta < 0 { "-" } else { "+" },
+            format_freed(delta.unsigned_abs())
+        ),
+        None => details,
     };
     [
         record.time.clone(),
@@ -170,6 +181,7 @@ mod tests {
             time: time.to_string(),
             manual,
             kind,
+            delta_30s: None,
             freed_bytes,
             duration_ms: 12,
             succeeded: vec!["워킹 셋".to_string()],
@@ -178,9 +190,24 @@ mod tests {
     }
 
     #[test]
+    fn old_records_and_signed_follow_up_round_trip() {
+        let mut r = record("t", true, RecordKind::Full, MIB);
+        let old = serde_json::to_string(&r).unwrap();
+        assert!(!old.contains("delta_30s"));
+        assert_eq!(serde_json::from_str::<CleanRecord>(&old).unwrap(), r);
+        r.delta_30s = Some(-(MIB as i64));
+        assert!(row_cells(&r)[3].contains("30초 -1 MB"));
+        assert_eq!(
+            serde_json::from_str::<CleanRecord>(&serde_json::to_string(&r).unwrap()).unwrap(),
+            r
+        );
+    }
+
+    #[test]
     fn record_from_report_maps_fields() {
         let report = CleanReport {
             kind: CleanKind::Full,
+            available_before: 0,
             freed_bytes: 128 * MIB,
             duration_ms: 42,
             succeeded: vec!["워킹 셋"],
@@ -197,6 +224,7 @@ mod tests {
 
         let cache = CleanReport {
             kind: CleanKind::CachePurge,
+            available_before: 0,
             freed_bytes: 1,
             duration_ms: 2,
             succeeded: vec![],

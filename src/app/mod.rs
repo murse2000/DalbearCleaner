@@ -73,6 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 const WM_APP: u32 = 0x8000;
+pub const WM_APP_HISTORY_UPDATED: u32 = WM_APP + 12;
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_METRICS: u32 = WM_APP + 2;
 pub const WM_APP_CLEAN_START: u32 = WM_APP + 3;

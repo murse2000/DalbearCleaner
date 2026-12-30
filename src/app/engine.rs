@@ -12,35 +12,8 @@ pub(super) fn spawn_engine(shared: Arc<Shared>) {
     }
 }
 
-const NIGHT_COLOR_REFRESH_SECS: u64 = 10;
-const NIGHT_COLOR_RETRY_SECS: u64 = 5;
-
-/// Decide whether the active night-color target should be (re)applied now.
-/// System events force an immediate refresh, a mismatched display ramp (for
-/// example after the OS reset gamma) re-applies on the next tick, failures
-/// retry sooner, and normal operation still periodically re-applies as a fallback.
-fn night_apply_due(
-    refresh: bool,
-    ramp_ok: bool,
-    error_logged: bool,
-    target_matches: bool,
-    elapsed: Option<Duration>,
-) -> bool {
-    if refresh {
-        return true;
-    }
-    if error_logged {
-        return elapsed.is_none_or(|t| t >= Duration::from_secs(NIGHT_COLOR_RETRY_SECS));
-    }
-    if !target_matches || !ramp_ok {
-        return true;
-    }
-    elapsed.is_none_or(|t| t >= Duration::from_secs(NIGHT_COLOR_REFRESH_SECS))
-}
-
 struct NightColorRuntime {
     target: Option<u32>,
-    last_apply: Option<Instant>,
     error_logged: bool,
     fullscreen_paused: bool,
 }
@@ -49,7 +22,6 @@ impl NightColorRuntime {
     fn new() -> Self {
         Self {
             target: None,
-            last_apply: None,
             error_logged: false,
             fullscreen_paused: false,
         }
@@ -87,28 +59,14 @@ impl NightColorRuntime {
         };
         match target {
             Some(kelvin) => {
-                // Verify the hardware ramp each tick so gamma resets caused by
-                // missed power/session events still recover within one second.
-                let ramp_ok = gamma.is_active() && gamma.has_kelvin(kelvin as f64);
-                let due = night_apply_due(
-                    refresh,
-                    ramp_ok,
-                    self.error_logged,
-                    self.target == Some(kelvin),
-                    self.last_apply.map(|t| t.elapsed()),
-                );
-                if !due {
-                    return;
-                }
                 if shared.shutdown.load(Ordering::SeqCst) {
                     gamma.restore();
                     self.target = None;
-                    self.last_apply = None;
                     self.error_logged = false;
                     self.fullscreen_paused = false;
                     return;
                 }
-                match gamma.apply_kelvin(kelvin as f64) {
+                match gamma.apply_kelvin(kelvin as f64, refresh) {
                     Ok(()) => {
                         if self.error_logged {
                             log::info("야간 색온도 적용 재개");
@@ -118,21 +76,18 @@ impl NightColorRuntime {
                         self.error_logged = false;
                         self.fullscreen_paused = false;
                         self.target = Some(kelvin);
-                        self.last_apply = Some(Instant::now());
                     }
                     Err(err) => {
                         if !self.error_logged {
                             log::warn(&format!("야간 색온도 적용 실패: {err}"));
                             self.error_logged = true;
                         }
-                        // Leave the failed target unapplied so it retries shortly.
-                        self.last_apply = Some(Instant::now());
                     }
                 }
             }
             None => {
                 let was_active = gamma.is_active() || self.target.is_some();
-                if was_active {
+                if was_active || self.error_logged {
                     gamma.restore();
                 }
                 if fullscreen_pause && !user_paused {
@@ -146,7 +101,6 @@ impl NightColorRuntime {
                     self.fullscreen_paused = false;
                 }
                 self.target = None;
-                self.last_apply = None;
                 self.error_logged = false;
             }
         }
@@ -160,6 +114,7 @@ fn engine_loop(shared: Arc<Shared>) {
     let mut sched = SchedulerState::new(0);
     let mut next_tick = Instant::now();
     let mut last_auto_check: Option<u64> = None;
+    let mut follow_up: Option<FollowUp> = None;
     let mut night = NightColorRuntime::new();
 
     loop {
@@ -168,7 +123,7 @@ fn engine_loop(shared: Arc<Shared>) {
         }
 
         if let Some(req) = shared.take_clean_request() {
-            run_clean(&shared, &mut sched, &start, req.kind, req.manual);
+            follow_up = Some(run_clean(&shared, &mut sched, &start, req.kind, req.manual));
             next_tick = Instant::now();
             continue;
         }
@@ -180,6 +135,9 @@ fn engine_loop(shared: Arc<Shared>) {
 
         if shared.take_history_clear_request() {
             let result = clear_history_with(&shared, history::save);
+            if result.is_ok() {
+                follow_up = None;
+            }
             if let Err(err) = &result {
                 log::error(&format!("정리 기록 저장 실패: {err}"));
             }
@@ -192,7 +150,20 @@ fn engine_loop(shared: Arc<Shared>) {
 
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + Duration::from_secs(1);
+            let sampled_at = Instant::now();
             let metrics = sampler.sample();
+            if let Some(delta) = FollowUp::observe(&mut follow_up, sampled_at, metrics) {
+                let mut history = shared.history.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(last) = history.records.first_mut() {
+                    last.delta_30s = Some(delta);
+                    let snapshot = history.clone();
+                    drop(history);
+                    if let Err(err) = history::save(&snapshot) {
+                        log::warn(&format!("정리 기록 저장 실패: {err}"));
+                    }
+                    post_to_ui(&shared, WM_APP_HISTORY_UPDATED, 0, 0);
+                }
+            }
             shared
                 .trend
                 .lock()
@@ -226,7 +197,7 @@ fn engine_loop(shared: Arc<Shared>) {
                     &cfg.auto_clean,
                     &metrics,
                     now_secs,
-                    &sched,
+                    &mut sched,
                     fullscreen,
                     cfg.targets.any_enabled(),
                 );
@@ -236,10 +207,12 @@ fn engine_loop(shared: Arc<Shared>) {
                     CleanAction::None => None,
                 };
                 if let Some((kind, manual)) = run {
-                    run_clean(&shared, &mut sched, &start, kind, manual);
+                    follow_up = Some(run_clean(&shared, &mut sched, &start, kind, manual));
                     next_tick = Instant::now();
                     continue;
                 }
+            } else {
+                sched.reset_pressure();
             }
 
             if cfg.general.auto_check_updates {
@@ -280,13 +253,38 @@ fn engine_loop(shared: Arc<Shared>) {
     shared.restore_night_color();
 }
 
+// The engine is the sole history writer. A new clean supersedes the pending sample.
+struct FollowUp {
+    finished: Instant,
+    before: u64,
+}
+impl FollowUp {
+    fn observe(
+        pending: &mut Option<Self>,
+        sampled_at: Instant,
+        m: crate::memory::Metrics,
+    ) -> Option<i64> {
+        let age = sampled_at
+            .duration_since(pending.as_ref()?.finished)
+            .as_secs();
+        if age < 30 {
+            return None;
+        }
+        let check = pending.take()?;
+        if age >= 33 || m.total_phys == 0 || check.before == 0 {
+            return None;
+        }
+        i64::try_from(i128::from(m.avail_phys) - i128::from(check.before)).ok()
+    }
+}
+
 fn run_clean(
     shared: &Shared,
     sched: &mut SchedulerState,
     start: &Instant,
     kind: CleanKind,
     manual: bool,
-) {
+) -> FollowUp {
     {
         let _guard = shared
             .clean_request
@@ -307,6 +305,10 @@ fn run_clean(
         CleanKind::CachePurge => cleaner::run_cache_purge(),
     };
 
+    let check = FollowUp {
+        finished: Instant::now(),
+        before: report.available_before,
+    };
     let now = start.elapsed().as_secs();
     match kind {
         CleanKind::Full => {
@@ -347,6 +349,7 @@ fn run_clean(
         shared.cleaning.store(false, Ordering::SeqCst);
     }
     post_to_ui(shared, WM_APP_CLEAN_DONE, usize::from(manual), 0);
+    check
 }
 
 fn spawn_update_check(shared: Arc<Shared>, manual: bool) {
@@ -472,69 +475,27 @@ fn fail_install(shared: &Shared, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn night_apply_due_handles_refresh_target_changes_and_periodic_sync() {
-        assert!(night_apply_due(
-            true,
-            true,
-            false,
-            true,
-            Some(Duration::ZERO)
-        ));
-        assert!(night_apply_due(
-            false,
-            true,
-            false,
-            false,
-            Some(Duration::ZERO)
-        ));
-        assert!(night_apply_due(
-            false,
-            false,
-            false,
-            true,
-            Some(Duration::ZERO)
-        ));
-        assert!(night_apply_due(false, true, false, true, None));
-        assert!(!night_apply_due(
-            false,
-            true,
-            false,
-            true,
-            Some(Duration::from_secs(NIGHT_COLOR_REFRESH_SECS - 1))
-        ));
-        assert!(night_apply_due(
-            false,
-            true,
-            false,
-            true,
-            Some(Duration::from_secs(NIGHT_COLOR_REFRESH_SECS))
-        ));
-    }
-
-    #[test]
-    fn night_apply_due_retries_failures_sooner() {
-        assert!(!night_apply_due(
-            false,
-            true,
-            true,
-            true,
-            Some(Duration::from_secs(NIGHT_COLOR_RETRY_SECS - 1))
-        ));
-        assert!(night_apply_due(
-            false,
-            true,
-            true,
-            true,
-            Some(Duration::from_secs(NIGHT_COLOR_RETRY_SECS))
-        ));
-        assert!(night_apply_due(
-            true,
-            false,
-            true,
-            false,
-            Some(Duration::ZERO)
-        ));
+    fn delayed_measurement_is_signed_once_and_expires() {
+        let finished = Instant::now();
+        let sample = crate::memory::Metrics {
+            total_phys: 1000,
+            avail_phys: 250,
+            ..Default::default()
+        };
+        let mut pending = Some(FollowUp {
+            finished,
+            before: 300,
+        });
+        let at = |t| finished + Duration::from_secs(t);
+        assert_eq!(FollowUp::observe(&mut pending, at(29), sample), None);
+        assert_eq!(FollowUp::observe(&mut pending, at(30), sample), Some(-50));
+        assert_eq!(FollowUp::observe(&mut pending, at(31), sample), None);
+        pending = Some(FollowUp {
+            finished,
+            before: 100,
+        });
+        assert_eq!(FollowUp::observe(&mut pending, at(60), sample), None);
+        assert!(pending.is_none());
     }
 }

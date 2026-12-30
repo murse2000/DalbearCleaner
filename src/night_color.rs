@@ -346,8 +346,9 @@ pub fn ramp_matches(current: &GammaRamp, expected: &GammaRamp, tolerance: u16) -
 /// Owns the original display ramps captured on first use so they can be restored.
 #[derive(Default)]
 pub struct GammaController {
-    originals: Vec<(String, Option<GammaRamp>)>,
+    originals: Vec<(String, GammaRamp)>,
     active: bool,
+    failed: std::collections::HashMap<String, std::time::Instant>,
 }
 
 impl GammaController {
@@ -355,79 +356,82 @@ impl GammaController {
         self.active
     }
 
-    /// Apply the color temperature gamma ramp to every attached display.
-    pub fn apply_kelvin(&mut self, kelvin: f64) -> Result<(), String> {
+    pub fn apply_kelvin(&mut self, kelvin: f64, refresh: bool) -> Result<(), String> {
         let ramp = gamma_ramp(kelvin);
-        let mut applied = 0usize;
-        for device in monitor_devices() {
-            let known = self.originals.iter().any(|(name, _)| *name == device);
-            let Some((original, ok)) = with_monitor_dc(&device, |dc| {
-                let original = if known { None } else { get_device_ramp(dc) };
-                let ok = set_device_ramp(dc, &ramp);
-                (original, ok)
-            }) else {
-                continue;
-            };
-            if ok {
-                applied += 1;
-                if !known {
-                    self.originals.push((device, original));
-                }
-            }
-        }
-        if applied == 0 {
-            return Err("지원되는 디스플레이에 감마 램프를 적용하지 못했습니다".to_string());
-        }
-        self.active = true;
-        Ok(())
+        self.sync(
+            monitor_devices(),
+            std::time::Instant::now(),
+            refresh,
+            &ramp,
+            |device| with_monitor_dc(device, get_device_ramp).flatten(),
+            |device, value| {
+                with_monitor_dc(device, |dc| set_device_ramp(dc, value)).unwrap_or(false)
+            },
+        )
     }
 
-    /// True when every modified display that is currently readable still shows
-    /// the ramp for `kelvin`, and no newly attached display is missing a ramp.
-    /// Unreadable (powered-off) displays are skipped until they come back.
-    pub fn has_kelvin(&self, kelvin: f64) -> bool {
-        if !self.active || self.originals.is_empty() {
-            return false;
+    fn sync(
+        &mut self,
+        devices: Vec<String>,
+        now: std::time::Instant,
+        refresh: bool,
+        ramp: &GammaRamp,
+        mut read: impl FnMut(&str) -> Option<GammaRamp>,
+        mut write: impl FnMut(&str, &GammaRamp) -> bool,
+    ) -> Result<(), String> {
+        self.failed.retain(|name, _| devices.contains(name));
+        if devices.is_empty() {
+            return Err("연결된 디스플레이가 없습니다".into());
         }
-        let expected = gamma_ramp(kelvin);
-        let present = monitor_devices();
-        let mut readable = 0usize;
-        for (device, _) in &self.originals {
-            if !present.contains(device) {
+        for device in devices {
+            let known = self.originals.iter().any(|(name, _)| *name == device);
+            let retry = refresh
+                || self
+                    .failed
+                    .get(&device)
+                    .is_none_or(|t| now.duration_since(*t).as_secs() >= 5);
+            if !retry {
                 continue;
             }
-            let Some(current) = with_monitor_dc(device, get_device_ramp).flatten() else {
+            let Some(current) = read(&device) else {
+                self.failed.insert(device, now);
                 continue;
             };
-            readable += 1;
-            if !ramp_matches(&current, &expected, RAMP_TOLERANCE) {
-                return false;
+            if !ramp_matches(&current, ramp, RAMP_TOLERANCE) {
+                if !write(&device, ramp) {
+                    self.failed.insert(device, now);
+                    continue;
+                }
+                if !known {
+                    self.originals.push((device.clone(), current));
+                }
             }
+            self.failed.remove(&device);
         }
-        if present
-            .iter()
-            .any(|device| !self.originals.iter().any(|(known, _)| known == device))
-        {
-            return false;
+        self.active = !self.originals.is_empty();
+        if !self.failed.is_empty() {
+            return Err(format!(
+                "감마 적용 실패 (5초 후 재시도): {}",
+                self.failed.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
         }
-        readable > 0
+        Ok(())
     }
 
     /// Restore only displays that this controller modified to their captured ramp.
     pub fn restore(&mut self) {
+        self.failed.clear();
         if !self.active && self.originals.is_empty() {
             return;
         }
         let present = monitor_devices();
-        let neutral = gamma_ramp(DAY_KELVIN);
         let entries = std::mem::take(&mut self.originals);
         let mut remaining = Vec::new();
         for (device, original) in entries {
             if !present.contains(&device) {
                 continue;
             }
-            let ramp = original.unwrap_or(neutral);
-            let ok = with_monitor_dc(&device, |dc| set_device_ramp(dc, &ramp)).unwrap_or(false);
+            let ok = with_monitor_dc(&device, |dc| set_device_ramp(dc, &original)).unwrap_or(false);
             if !ok {
                 remaining.push((device, original));
             }
@@ -742,10 +746,62 @@ mod tests {
     }
 
     #[test]
+    fn partial_failure_retries_only_failed_monitor_and_stops_when_stable() {
+        let mut controller = GammaController::default();
+        let start = std::time::Instant::now();
+        let day = gamma_ramp(DAY_KELVIN);
+        let night = gamma_ramp(3400.);
+        let mut writes = Vec::new();
+        for t in [0, 1, 4, 5, 10, 60, 600] {
+            let result = controller.sync(
+                vec!["A".into(), "B".into()],
+                start + std::time::Duration::from_secs(t),
+                t == 60,
+                &night,
+                |name| {
+                    Some(if t == 0 || (name == "B" && t <= 5) {
+                        day
+                    } else {
+                        night
+                    })
+                },
+                |name, _| {
+                    writes.push((t, name.to_owned()));
+                    name == "A" || t >= 5
+                },
+            );
+            assert_eq!(result.is_ok(), t >= 5);
+        }
+        assert_eq!(writes, [(0, "A".into()), (0, "B".into()), (5, "B".into())]);
+        assert_eq!(
+            controller.originals,
+            vec![("A".into(), day), ("B".into(), day)]
+        );
+    }
+
+    #[test]
+    fn unreadable_monitor_is_not_overwritten() {
+        let mut controller = GammaController::default();
+        assert!(
+            controller
+                .sync(
+                    vec!["A".into()],
+                    std::time::Instant::now(),
+                    false,
+                    &gamma_ramp(3400.),
+                    |_| None,
+                    |_, _| panic!("unreadable")
+                )
+                .is_err()
+        );
+        assert!(!controller.is_active());
+    }
+
+    #[test]
     fn gamma_controller_starts_inactive() {
         let controller = GammaController::default();
         assert!(!controller.is_active());
-        assert!(!controller.has_kelvin(3400.0));
+        assert!(controller.failed.is_empty());
     }
 
     #[test]

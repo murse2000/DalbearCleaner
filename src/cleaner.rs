@@ -40,6 +40,7 @@ pub enum CleanKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CleanReport {
     pub kind: CleanKind,
+    pub available_before: u64,
     pub freed_bytes: u64,
     pub duration_ms: u64,
     pub succeeded: Vec<&'static str>,
@@ -133,7 +134,12 @@ pub fn run_full(targets: &TargetConfig) -> CleanReport {
     let after = available_phys_bytes();
     CleanReport {
         kind: CleanKind::Full,
-        freed_bytes: after.saturating_sub(before),
+        available_before: before,
+        freed_bytes: if before == 0 {
+            0
+        } else {
+            after.saturating_sub(before)
+        },
         duration_ms: started.elapsed().as_millis() as u64,
         succeeded,
         failed,
@@ -159,7 +165,12 @@ pub fn run_cache_purge() -> CleanReport {
     let after = available_phys_bytes();
     CleanReport {
         kind: CleanKind::CachePurge,
-        freed_bytes: after.saturating_sub(before),
+        available_before: before,
+        freed_bytes: if before == 0 {
+            0
+        } else {
+            after.saturating_sub(before)
+        },
         duration_ms: started.elapsed().as_millis() as u64,
         succeeded,
         failed,
@@ -355,6 +366,7 @@ mod tests {
     fn report_helpers() {
         let ok = CleanReport {
             kind: CleanKind::Full,
+            available_before: 0,
             freed_bytes: 10,
             duration_ms: 1,
             succeeded: vec!["a"],

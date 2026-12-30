@@ -212,6 +212,16 @@ unsafe extern "system" fn main_wndproc(
                 app.on_autostart_done();
                 LRESULT(0)
             }
+            WM_APP_HISTORY_UPDATED => {
+                let snapshot = app
+                    .shared
+                    .history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                app.ui.refresh_history(&snapshot);
+                LRESULT(0)
+            }
             WM_APP_HISTORY_CLEARED => {
                 app.on_history_cleared();
                 LRESULT(0)
