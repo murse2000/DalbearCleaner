@@ -38,16 +38,27 @@ impl NightColorRuntime {
         let mut gamma = shared.night_color.lock().unwrap_or_else(|e| e.into_inner());
         // Read the freshest config while holding the gamma lock so a UI disable
         // commit cannot be overwritten by a stale snapshot.
-        let cfg = shared
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .night_color
-            .clone();
+        let (cfg, smart) = {
+            let c = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            (c.night_color.clone(), c.smart.clone())
+        };
+        let excluded = cfg.enabled && crate::clipboard::is_excluded_process(&smart.exceptions);
         let user_paused = shared.is_night_color_paused();
         let fullscreen_pause =
             cfg.enabled && cfg.pause_in_fullscreen && scheduler::is_exclusive_fullscreen_game();
-        let target = if user_paused || fullscreen_pause {
+        let preview = {
+            let mut p = shared.preview.lock().unwrap_or_else(|e| e.into_inner());
+            if user_paused
+                || fullscreen_pause
+                || excluded
+                || p.as_ref()
+                    .is_some_and(|(_, _, until)| Instant::now() >= *until)
+            {
+                *p = None;
+            }
+            p.clone()
+        };
+        let target = if user_paused || fullscreen_pause || excluded {
             None
         } else {
             crate::night_color::quantized_target_kelvin_for(
@@ -57,7 +68,7 @@ impl NightColorRuntime {
                 utc_offset_minutes,
             )
         };
-        match target {
+        match target.or_else(|| preview.as_ref().map(|(_, k, _)| *k as u32)) {
             Some(kelvin) => {
                 if shared.shutdown.load(Ordering::SeqCst) {
                     gamma.restore();
@@ -66,7 +77,12 @@ impl NightColorRuntime {
                     self.fullscreen_paused = false;
                     return;
                 }
-                match gamma.apply_kelvin(kelvin as f64, refresh) {
+                match gamma.apply_kelvin(
+                    target,
+                    refresh,
+                    &smart,
+                    preview.as_ref().map(|(id, k, _)| (id.as_str(), *k)),
+                ) {
                     Ok(()) => {
                         if self.error_logged {
                             log::info("야간 색온도 적용 재개");
@@ -110,7 +126,8 @@ impl NightColorRuntime {
 fn engine_loop(shared: Arc<Shared>) {
     let start = Instant::now();
     let mut sampler = Sampler::new();
-    let _ = sampler.sample(); // prime PDH counters
+    let mut tracker = crate::smart::Tracker::default();
+    let mut last_scan = None::<u64>;
     let mut sched = SchedulerState::new(0);
     let mut next_tick = Instant::now();
     let mut last_auto_check: Option<u64> = None;
@@ -151,11 +168,35 @@ fn engine_loop(shared: Arc<Shared>) {
         if Instant::now() >= next_tick {
             next_tick = Instant::now() + Duration::from_secs(1);
             let sampled_at = Instant::now();
-            let metrics = sampler.sample();
+            let cfg = shared
+                .config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let now_secs = start.elapsed().as_secs();
+            let visible = shared.hwnd().is_some_and(|hwnd| unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool()
+            });
+            let scan = visible
+                || cfg.auto_clean.working_set_percent_enabled
+                || last_scan.is_none_or(|t| now_secs >= t + 5);
+            let metrics = sampler.tick(scan);
+            if scan {
+                last_scan = Some(now_secs);
+                tracker.observe(
+                    now_secs,
+                    &mut sampler.rows,
+                    &mut shared.dashboard.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+
             if let Some(delta) = FollowUp::observe(&mut follow_up, sampled_at, metrics) {
                 let mut history = shared.history.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(last) = history.records.first_mut() {
                     last.delta_30s = Some(delta);
+                    if !last.manual && cfg.smart.adaptive {
+                        tracker.outcome(now_secs, delta);
+                    }
                     let snapshot = history.clone();
                     drop(history);
                     if let Err(err) = history::save(&snapshot) {
@@ -172,12 +213,6 @@ fn engine_loop(shared: Arc<Shared>) {
             *shared.metrics.lock().unwrap_or_else(|e| e.into_inner()) = metrics;
             post_to_ui(&shared, WM_APP_METRICS, 0, 0);
 
-            let cfg = shared
-                .config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let now_secs = start.elapsed().as_secs();
             night.tick(
                 &shared,
                 crate::util::local_minutes_of_day(),
@@ -190,11 +225,35 @@ fn engine_loop(shared: Arc<Shared>) {
                 || cfg.auto_clean.working_set_percent_enabled
                 || cfg.auto_clean.interval_enabled
                 || cfg.auto_clean.cache_purge_enabled;
-            if !shared.is_auto_paused() && auto_relevant {
+            let protected = cfg.smart.protect
+                && (sampler.names.is_empty()
+                    || sampler.names.iter().any(|n| cfg.smart.apps.contains(n)));
+            let delay = tracker.blocked(now_secs, cfg.smart.adaptive);
+            shared
+                .dashboard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status = if shared.is_auto_paused() {
+                "자동 정리 일시 정지"
+            } else if protected {
+                "보호 모드 · 자동 정리 보류"
+            } else if delay {
+                "확보 효과 낮음 · 자동 정리 보류"
+            } else if !sampler.valid_cache {
+                "캐시 측정 불가 · 자동 캐시 정리 보류"
+            } else if !auto_relevant {
+                "자동 정리 꺼짐"
+            } else {
+                "자동 정리 대기"
+            }
+            .into();
+            if !shared.is_auto_paused() && auto_relevant && !protected && !delay {
                 let fullscreen = cfg.auto_clean.skip_fullscreen
                     && (scheduler::is_fullscreen_foreground() || scheduler::is_presentation_mode());
+                let mut policy = cfg.auto_clean.clone();
+                policy.cache_purge_enabled &= sampler.valid_cache;
                 let action = scheduler::evaluate(
-                    &cfg.auto_clean,
+                    &policy,
                     &metrics,
                     now_secs,
                     &mut sched,
@@ -207,6 +266,13 @@ fn engine_loop(shared: Arc<Shared>) {
                     CleanAction::None => None,
                 };
                 if let Some((kind, manual)) = run {
+                    if cfg.smart.protect
+                        && !scan
+                        && crate::memory::protection_active(&cfg.smart.apps)
+                    {
+                        sched.reset_pressure();
+                        continue;
+                    }
                     follow_up = Some(run_clean(&shared, &mut sched, &start, kind, manual));
                     next_tick = Instant::now();
                     continue;

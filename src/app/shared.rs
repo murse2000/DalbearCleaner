@@ -34,6 +34,8 @@ pub struct AutostartOutcome {
 }
 
 pub struct Shared {
+    pub dashboard: Mutex<crate::smart::Dashboard>,
+    pub preview: Mutex<Option<(String, i32, std::time::Instant)>>,
     pub config: Mutex<Config>,
     pub metrics: Mutex<Metrics>,
     pub last_report: Mutex<Option<CleanReport>>,
@@ -70,6 +72,8 @@ impl Shared {
     pub fn new(config: Config) -> Self {
         Self {
             config: Mutex::new(config),
+            dashboard: Mutex::default(),
+            preview: Mutex::default(),
             metrics: Mutex::new(Metrics::default()),
             last_report: Mutex::new(None),
             update_state: Mutex::new(UpdateState::Idle),
@@ -137,6 +141,7 @@ impl Shared {
 
     /// Restore the original display gamma ramps and mark night color inactive.
     pub fn restore_night_color(&self) {
+        *self.preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.night_color
             .lock()
             .unwrap_or_else(|e| e.into_inner())

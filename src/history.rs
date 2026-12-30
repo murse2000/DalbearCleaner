@@ -105,6 +105,59 @@ pub fn row_cells(record: &CleanRecord) -> [String; 4] {
     ]
 }
 
+fn ordinal(s: &str) -> Option<i64> {
+    let year = s.get(0..4)?.parse::<i32>().ok()?;
+    let day = crate::night_color::day_of_year(
+        year,
+        s.get(5..7)?.parse().ok()?,
+        s.get(8..10)?.parse().ok()?,
+    )?;
+    let y = i64::from(year) - 1;
+    Some(365 * y + y / 4 - y / 100 + y / 400 + i64::from(day))
+}
+
+pub fn statistics(h: &CleanHistory, today: &str) -> String {
+    let Some(now) = ordinal(today) else {
+        return String::new();
+    };
+    let mut days = [(0usize, 0u64); 7];
+    let (mut manual, mut failures, mut measured, mut increased) = (0, 0, 0, 0);
+    for r in &h.records {
+        let Some(i) = ordinal(&r.time)
+            .map(|t| now - t)
+            .filter(|i| (0..7).contains(i))
+        else {
+            continue;
+        };
+        let (count, bytes) = &mut days[i as usize];
+        *count += 1;
+        *bytes = bytes.saturating_add(r.freed_bytes);
+        manual += usize::from(r.manual);
+        failures += usize::from(!r.failed.is_empty());
+        if let Some(delta) = r.delta_30s {
+            measured += 1;
+            increased += usize::from(delta > 0);
+        }
+    }
+    let total: usize = days.iter().map(|(n, _)| n).sum();
+    let bytes = days.iter().fold(0u64, |sum, (_, b)| sum.saturating_add(*b));
+    let mut text = format!(
+        "최근 7일   {total}회   ·   직후 확보량 합계 {}\r\n수동 {manual}회   자동 {}회   일부 실패 {failures}회\r\n\r\n",
+        format_freed(bytes),
+        total - manual
+    );
+    for ((count, bytes), name) in days.iter().zip([
+        "오늘", "어제", "2일 전", "3일 전", "4일 전", "5일 전", "6일 전",
+    ]) {
+        text.push_str(&format!(
+            "{name}    {count}회    {}   {}\r\n",
+            format_freed(*bytes),
+            "▰".repeat((*count).min(10))
+        ));
+    }
+    text.push_str(&format!("\r\n30초 뒤 가용량 증가   {increased} / {measured}건\r\n다른 앱의 메모리 사용 변화도 포함됩니다."));
+    text
+}
 pub fn summary_text(history: &CleanHistory) -> String {
     if history.records.is_empty() {
         return "정리 기록이 아직 없습니다".to_string();
@@ -187,6 +240,15 @@ mod tests {
             succeeded: vec!["워킹 셋".to_string()],
             failed: Vec::new(),
         }
+    }
+
+    #[test]
+    fn stats_roll_over_new_year_and_ignore_invalid_dates() {
+        let mut h = CleanHistory::default();
+        for t in ["2026-12-26", "2026-12-25", "2027-01-01", "bad"] {
+            h.push(record(t, true, RecordKind::Full, MIB));
+        }
+        assert!(statistics(&h, "2027-01-01").contains("최근 7일   2회"));
     }
 
     #[test]

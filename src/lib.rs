@@ -21,3 +21,5 @@ pub mod ui;
 pub mod updater;
 pub mod util;
 pub mod winhttp;
+
+pub mod smart;

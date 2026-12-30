@@ -1476,7 +1476,79 @@ impl App {
         let id = wparam.0 & 0xFFFF;
         let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
 
+        use ui::advanced as adv;
+        const PRESETS: &str = "ollama.exe,lm studio.exe,llama-server.exe,studio64.exe,unity.exe,rustc.exe,blender.exe,ffmpeg.exe";
         match id {
+            adv::SMART | adv::DISPLAY | adv::STATS if code == BN_CLICKED => {
+                let cfg = self.config_snapshot();
+                self.ui.advanced.open(&cfg);
+                self.ui.advanced.stats(
+                    &self
+                        .shared
+                        .history
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                self.ui.set_page(match id {
+                    adv::SMART => Page::Smart,
+                    adv::DISPLAY => Page::Displays,
+                    _ => Page::Stats,
+                });
+            }
+            adv::MONITOR if code == CBN_SELCHANGE => {
+                self.ui
+                    .advanced
+                    .select(&self.shared.config.lock().unwrap_or_else(|e| e.into_inner()));
+                self.ui.advanced.note(true, "보정값을 바꾼 뒤 저장하세요");
+            }
+            adv::PICK | adv::EXCEPT if code == BN_CLICKED => {
+                if let Some(name) = ui::pick_running_app(self.hwnd) {
+                    self.ui.advanced.add_apps(id == adv::EXCEPT, &name);
+                }
+            }
+            adv::PRESETS if code == BN_CLICKED => self.ui.advanced.add_apps(false, PRESETS),
+            adv::SAVE | adv::SAVE_NIGHT if code == BN_CLICKED => {
+                let night = id == adv::SAVE_NIGHT;
+                let mut cfg = self.config_snapshot();
+                self.ui.advanced.read(&mut cfg, night);
+                if self.update_config(|c| c.smart = cfg.smart) {
+                    self.ui.advanced.note(night, "저장 완료");
+                    if night {
+                        *self
+                            .shared
+                            .preview
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        self.shared.request_night_color_refresh();
+                    }
+                } else {
+                    self.ui.advanced.note(night, "저장 실패");
+                }
+            }
+            adv::PREVIEW if code == BN_CLICKED => {
+                if self.shared.is_night_color_paused() {
+                    self.ui.advanced.note(true, "야간 일시 정지를 해제하세요");
+                } else if let Some((key, k)) = self.ui.advanced.offset() {
+                    let evening = self
+                        .shared
+                        .config
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .night_color
+                        .night_kelvin;
+                    *self
+                        .shared
+                        .preview
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some((
+                        key,
+                        evening as i32 + k,
+                        Instant::now() + Duration::from_secs(10),
+                    ));
+                    self.shared.request_night_color_refresh();
+                    self.ui.advanced.note(true, "10초 후 일정으로 돌아갑니다");
+                }
+            }
             ui::ID_NAV_HOME => {
                 if code == BN_CLICKED {
                     self.ui.set_page(Page::Home);
@@ -1842,6 +1914,15 @@ impl App {
     }
 
     fn on_metrics(&mut self) {
+        if self.ui.page == Page::Smart {
+            self.ui.advanced.update(
+                &self
+                    .shared
+                    .dashboard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
         let metrics = self.shared.current_metrics();
         self.ui.update_metrics(&metrics);
         self.ui.invalidate_trend();

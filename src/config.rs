@@ -35,6 +35,7 @@ pub enum ThemeMode {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub smart: crate::smart::Options,
     pub auto_clean: AutoCleanConfig,
     pub targets: TargetConfig,
     pub general: GeneralConfig,
@@ -473,6 +474,7 @@ impl HotkeyChord {
 impl Config {
     /// Clamp numeric fields to the values offered by the UI.
     pub fn normalize(&mut self) {
+        self.smart.normalize();
         let a = &mut self.auto_clean;
         a.physical_percent = snap(a.physical_percent, &PERCENT_OPTIONS, 90);
         a.pagefile_percent = snap(a.pagefile_percent, &PERCENT_OPTIONS, 90);

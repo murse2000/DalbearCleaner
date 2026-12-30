@@ -18,6 +18,7 @@ pub enum CleanAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerState {
     pressure: [Option<(u32, u64)>; 3],
+    cache_since: Option<(u64, u64)>,
     last_sample: Option<u64>,
     pub start_secs: u64,
     pub last_clean_secs: Option<u64>,
@@ -29,6 +30,7 @@ impl SchedulerState {
     pub fn new(start_secs: u64) -> Self {
         Self {
             pressure: [None; 3],
+            cache_since: None,
             last_sample: None,
             start_secs,
             last_clean_secs: None,
@@ -38,6 +40,7 @@ impl SchedulerState {
     }
 
     pub fn reset_pressure(&mut self) {
+        self.cache_since = None;
         self.pressure = [None; 3];
         self.last_sample = None;
     }
@@ -122,20 +125,33 @@ pub fn evaluate(
     }
 
     // Anti-stutter cache purge: only when BOTH thresholds are met.
-    if cfg.cache_purge_enabled
+    let high = cfg.cache_purge_enabled
+        && m.total_phys > 0
         && m.cached_mb() >= cfg.cache_min_mb as u64
-        && m.free_mb() < cfg.free_max_mb as u64
-        && cooldown_ok(
-            st.last_cache_purge_secs,
-            now_secs,
-            CACHE_PURGE_COOLDOWN_SECS,
-        )
+        && m.free_mb() < cfg.free_max_mb as u64;
+    if !high {
+        st.cache_since = None;
+    } else if st
+        .cache_since
+        .is_none_or(|(_, last)| now_secs.abs_diff(last) > 2)
     {
-        return CleanAction::CachePurge;
+        st.cache_since = Some((now_secs, now_secs));
+    }
+    if let Some((since, last)) = &mut st.cache_since {
+        *last = now_secs;
+        if now_secs.saturating_sub(*since) >= 5
+            && cooldown_ok(
+                st.last_cache_purge_secs,
+                now_secs,
+                CACHE_PURGE_COOLDOWN_SECS,
+            )
+        {
+            return CleanAction::CachePurge;
+        }
     }
 
     if !any_targets {
-        st.reset_pressure();
+        st.pressure = [None; 3];
         return CleanAction::None;
     }
 
@@ -530,12 +546,24 @@ mod tests {
             evaluate(&cfg, &make(1023, 1000), 10, &mut st, false, true),
             CleanAction::None
         );
+        for t in 5..10 {
+            assert_eq!(
+                evaluate(&cfg, &make(1024, 4095), t, &mut st, false, false),
+                CleanAction::None
+            );
+        }
         // Both met -> purge, even when no clean targets are enabled.
         assert_eq!(
             evaluate(&cfg, &make(1024, 4095), 10, &mut st, false, false),
             CleanAction::CachePurge
         );
         st.on_cache_purge(10);
+        for t in 64..69 {
+            assert_eq!(
+                evaluate(&cfg, &make(2000, 1000), t, &mut st, false, true),
+                CleanAction::None
+            );
+        }
         assert_eq!(
             evaluate(&cfg, &make(2000, 1000), 69, &mut st, false, true),
             CleanAction::None
@@ -544,6 +572,30 @@ mod tests {
             evaluate(&cfg, &make(2000, 1000), 70, &mut st, false, true),
             CleanAction::CachePurge
         );
+    }
+
+    #[test]
+    fn cache_spikes_and_invalid_samples_do_not_trigger() {
+        let mut cfg = base_cfg();
+        cfg.cache_purge_enabled = true;
+        cfg.cache_min_mb = 1024;
+        cfg.free_max_mb = 4096;
+        let mut st = SchedulerState::new(0);
+        for tick in 0..=10 {
+            let mut m = metrics(50., 50., 2048, 1000);
+            if tick == 4 {
+                m.total_phys = 0;
+            }
+            let action = evaluate(&cfg, &m, tick, &mut st, false, false);
+            assert_eq!(
+                action,
+                if tick == 10 {
+                    CleanAction::CachePurge
+                } else {
+                    CleanAction::None
+                }
+            );
+        }
     }
 
     #[test]
@@ -564,6 +616,12 @@ mod tests {
             cached_bytes: 2048 * MIB,
         };
         let mut st = SchedulerState::new(0);
+        for t in 5..10 {
+            assert_eq!(
+                evaluate(&cfg, &m, t, &mut st, false, true),
+                CleanAction::None
+            );
+        }
         assert_eq!(
             evaluate(&cfg, &m, 10, &mut st, false, true),
             CleanAction::CachePurge
@@ -596,6 +654,13 @@ mod tests {
         );
 
         cfg.skip_fullscreen = false;
+        cfg.interval_enabled = false;
+        for t in 9995..10000 {
+            assert_eq!(
+                evaluate(&cfg, &m, t, &mut st, true, true),
+                CleanAction::None
+            );
+        }
         assert_eq!(
             evaluate(&cfg, &m, 10_000, &mut st, true, true),
             CleanAction::CachePurge

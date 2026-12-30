@@ -1,5 +1,7 @@
 //! Win32 UI: controls, layout, pages and GDI drawing.
 
+pub mod advanced;
+pub use app_picker::pick_running_app;
 mod app_picker;
 mod clipboard_protect;
 mod clipboard_window;
@@ -147,6 +149,9 @@ pub const ID_BTN_CLIPBOARD_PROTECT: usize = 706;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
+    Smart,
+    Displays,
+    Stats,
     #[default]
     Home,
     History,
@@ -200,6 +205,7 @@ impl Fonts {
 
 #[derive(Default)]
 pub struct Ui {
+    pub advanced: advanced::Advanced,
     pub hwnd: HWND,
     pub dpi: u32,
     pub fonts: Fonts,
@@ -564,6 +570,7 @@ pub fn create(parent: HWND) -> Ui {
     };
 
     let mut ui = Ui {
+        advanced: advanced::Advanced::new(parent, hinst),
         hwnd: parent,
         dpi,
         fonts: Fonts::create(dpi),
@@ -799,6 +806,7 @@ pub fn create(parent: HWND) -> Ui {
 
 impl Ui {
     fn apply_fonts(&self) {
+        self.advanced.fonts(&self.fonts);
         unsafe {
             set_font(self.nav_home, self.fonts.nav);
             set_font(self.nav_history, self.fonts.nav);
@@ -1092,6 +1100,7 @@ impl Ui {
     }
 
     pub fn refresh_history(&self, history: &CleanHistory) {
+        self.advanced.stats(history);
         set_text(self.history_summary, &history::summary_text(history));
         if self.history_list.0.is_null() {
             return;
@@ -1333,6 +1342,7 @@ impl Ui {
 
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
+        self.advanced.show(page);
         let show_home = page == Page::Home;
         let show_history = page == Page::History;
         let show_night = page == Page::Night;
@@ -1487,6 +1497,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
         ui.apply_fonts();
         old.delete();
     }
+    ui.advanced.layout(dpi);
     let combo_h = 200;
 
     place_rect(ui.nav_home, 12, 4, 72, 24, dpi);
@@ -1505,7 +1516,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
         place_rect(ui.metric_names[i], 20, y, 104, 18, dpi);
         place_rect(ui.metric_values[i], 128, y, 252, 18, dpi);
     }
-    place_rect(ui.btn_clean, 20, 306, 360, 34, dpi);
+    place_rect(ui.btn_clean, 20, 306, 214, 34, dpi);
     place_rect(ui.last_report, 20, 344, 360, 18, dpi);
     place_rect(ui.tray_hint, 20, 365, 360, 16, dpi);
     place_rect(ui.footer_hint, 20, 384, 360, 14, dpi);
@@ -1529,7 +1540,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     }
 
     // Night color page.
-    place_rect(ui.night_heading, 16, 34, 368, 20, dpi);
+    place_rect(ui.night_heading, 16, 34, 230, 20, dpi);
     place_rect(ui.grp_night, 12, 58, 376, 312, dpi);
     place_rect(ui.chk_night_enabled, 24, 76, 352, 18, dpi);
     place_rect(ui.lbl_night_mode, 24, 102, 64, 16, dpi);

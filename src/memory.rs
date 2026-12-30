@@ -8,11 +8,13 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
-    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_LARGE,
+    PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 use windows::Win32::System::ProcessStatus::{
     GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+    PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
@@ -131,7 +133,9 @@ impl PdhSampler {
             for &counter in &self.counters {
                 let mut value = PDH_FMT_COUNTERVALUE::default();
                 let status = PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, None, &mut value);
-                if status != 0 || value.CStatus != 0 {
+                if status != 0
+                    || !matches!(value.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+                {
                     return None;
                 }
                 let bytes = value.Anonymous.largeValue;
@@ -156,16 +160,27 @@ impl Drop for PdhSampler {
 /// Stateful sampler; keeps the PDH query open between samples.
 pub struct Sampler {
     pdh: Option<PdhSampler>,
+    pub rows: Vec<crate::smart::Process>,
+    pub names: Vec<String>,
+    pub valid_cache: bool,
+    ws: u64,
 }
 
 impl Sampler {
     pub fn new() -> Self {
         Self {
             pdh: PdhSampler::new(),
+            rows: vec![],
+            names: vec![],
+            valid_cache: false,
+            ws: 0,
         }
     }
 
     pub fn sample(&mut self) -> Metrics {
+        self.tick(true)
+    }
+    pub fn tick(&mut self, scan: bool) -> Metrics {
         let mut ms = MEMORYSTATUSEX {
             dwLength: size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
@@ -182,14 +197,14 @@ impl Sampler {
             let _ = GetPerformanceInfo(&mut pi, size_of::<PERFORMANCE_INFORMATION>() as u32);
         }
         let page = pi.PageSize as u64;
-        let cached_fallback = (pi.SystemCache as u64).saturating_mul(page);
-        let cached = self
-            .pdh
-            .as_ref()
-            .and_then(|p| p.read())
-            .unwrap_or(cached_fallback);
 
-        let ws_total = sum_working_sets();
+        let cached = self.pdh.as_ref().and_then(|p| p.read());
+        self.valid_cache = cached.is_some() && ms.ullTotalPhys > 0;
+
+        if scan {
+            self.ws = scan_processes(&mut self.rows, &mut self.names);
+        }
+        let ws_total = self.ws;
 
         Metrics {
             total_phys: ms.ullTotalPhys,
@@ -197,7 +212,7 @@ impl Sampler {
             commit_total: (pi.CommitLimit as u64).saturating_mul(page),
             commit_used: (pi.CommitTotal as u64).saturating_mul(page),
             ws_total,
-            cached_bytes: cached,
+            cached_bytes: cached.unwrap_or_default(),
         }
     }
 }
@@ -208,7 +223,14 @@ impl Default for Sampler {
     }
 }
 
-fn sum_working_sets() -> u64 {
+pub fn protection_active(apps: &[String]) -> bool {
+    let mut names = Vec::new();
+    scan_processes(&mut Vec::new(), &mut names);
+    names.is_empty() || names.iter().any(|n| apps.contains(n))
+}
+fn scan_processes(rows: &mut Vec<crate::smart::Process>, names: &mut Vec<String>) -> u64 {
+    rows.clear();
+    names.clear();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return 0;
@@ -221,15 +243,34 @@ fn sum_working_sets() -> u64 {
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 let pid = entry.th32ProcessID;
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                names.push(name.clone());
                 if pid != 0
                     && let Ok(handle) =
                         OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
                 {
-                    let mut pmc = PROCESS_MEMORY_COUNTERS {
-                        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                    let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+                        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
                         ..Default::default()
                     };
-                    if K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb).as_bool() {
+                    if K32GetProcessMemoryInfo(
+                        handle,
+                        (&raw mut pmc).cast::<PROCESS_MEMORY_COUNTERS>(),
+                        pmc.cb,
+                    )
+                    .as_bool()
+                    {
+                        rows.push(crate::smart::Process {
+                            pid,
+                            name,
+                            ws: pmc.WorkingSetSize as u64,
+                            private: pmc.PrivateUsage as u64,
+                        });
                         total = total.saturating_add(pmc.WorkingSetSize as u64);
                     }
                     let _ = CloseHandle(handle);
@@ -285,6 +326,24 @@ mod tests {
         assert_eq!(m.ws_pct(), 0.0);
         assert_eq!(m.cached_pct(), 0.0);
         assert_eq!(m.used_phys(), 0);
+    }
+
+    #[test]
+    #[ignore = "two-minute local sampler soak"]
+    fn live_sampler_soak() {
+        let mut sampler = Sampler::new();
+        let mut dashboard = crate::smart::Dashboard::default();
+        let mut tracker = crate::smart::Tracker::default();
+        for tick in 0..120 {
+            let scan = tick % 5 == 0 || tick >= 60;
+            let m = sampler.tick(scan);
+            assert!(m.total_phys > 0 && m.ws_total > 0 && m.avail_phys <= m.total_phys);
+            if scan {
+                tracker.observe(tick, &mut sampler.rows, &mut dashboard);
+                assert!(!dashboard.top.is_empty());
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
 
     #[test]

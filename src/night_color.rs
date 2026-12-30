@@ -356,16 +356,38 @@ impl GammaController {
         self.active
     }
 
-    pub fn apply_kelvin(&mut self, kelvin: f64, refresh: bool) -> Result<(), String> {
-        let ramp = gamma_ramp(kelvin);
+    pub fn apply_kelvin(
+        &mut self,
+        kelvin: Option<u32>,
+        refresh: bool,
+        options: &crate::smart::Options,
+        preview: Option<(&str, i32)>,
+    ) -> Result<(), String> {
+        let displays = displays();
+        let path = |id: &str| {
+            displays
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| d.path.as_str())
+        };
         self.sync(
-            monitor_devices(),
+            displays.iter().map(|d| d.id.clone()).collect(),
             std::time::Instant::now(),
             refresh,
-            &ramp,
-            |device| with_monitor_dc(device, get_device_ramp).flatten(),
-            |device, value| {
-                with_monitor_dc(device, |dc| set_device_ramp(dc, value)).unwrap_or(false)
+            |id| {
+                preview
+                    .filter(|(key, _)| *key == id)
+                    .map(|(_, k)| k)
+                    .or_else(|| {
+                        kelvin.map(|k| k as i32 + options.offsets.get(id).copied().unwrap_or(0))
+                    })
+                    .map(|k| gamma_ramp(k.clamp(2200, 6500) as f64))
+            },
+            |id| with_monitor_dc(path(id)?, get_device_ramp).flatten(),
+            |id, value| {
+                path(id)
+                    .and_then(|p| with_monitor_dc(p, |dc| set_device_ramp(dc, value)))
+                    .unwrap_or(false)
             },
         )
     }
@@ -375,7 +397,7 @@ impl GammaController {
         devices: Vec<String>,
         now: std::time::Instant,
         refresh: bool,
-        ramp: &GammaRamp,
+        target: impl Fn(&str) -> Option<GammaRamp>,
         mut read: impl FnMut(&str) -> Option<GammaRamp>,
         mut write: impl FnMut(&str, &GammaRamp) -> bool,
     ) -> Result<(), String> {
@@ -384,7 +406,12 @@ impl GammaController {
             return Err("연결된 디스플레이가 없습니다".into());
         }
         for device in devices {
-            let known = self.originals.iter().any(|(name, _)| *name == device);
+            let saved = self.originals.iter().position(|(name, _)| *name == device);
+            let desired = target(&device);
+            let Some(ramp) = desired.or_else(|| saved.map(|i| self.originals[i].1)) else {
+                self.failed.remove(&device);
+                continue;
+            };
             let retry = refresh
                 || self
                     .failed
@@ -397,14 +424,19 @@ impl GammaController {
                 self.failed.insert(device, now);
                 continue;
             };
-            if !ramp_matches(&current, ramp, RAMP_TOLERANCE) {
-                if !write(&device, ramp) {
+            if !ramp_matches(&current, &ramp, RAMP_TOLERANCE) {
+                if !write(&device, &ramp) {
                     self.failed.insert(device, now);
                     continue;
                 }
-                if !known {
+                if saved.is_none() {
                     self.originals.push((device.clone(), current));
                 }
+            }
+            if desired.is_none()
+                && let Some(i) = saved
+            {
+                self.originals.swap_remove(i);
             }
             self.failed.remove(&device);
         }
@@ -424,20 +456,24 @@ impl GammaController {
         if !self.active && self.originals.is_empty() {
             return;
         }
-        let present = monitor_devices();
-        let entries = std::mem::take(&mut self.originals);
-        let mut remaining = Vec::new();
-        for (device, original) in entries {
-            if !present.contains(&device) {
-                continue;
-            }
-            let ok = with_monitor_dc(&device, |dc| set_device_ramp(dc, &original)).unwrap_or(false);
-            if !ok {
-                remaining.push((device, original));
-            }
-        }
-        self.active = !remaining.is_empty();
-        self.originals = remaining;
+        let displays = displays();
+        let _ = self.sync(
+            displays.iter().map(|d| d.id.clone()).collect(),
+            std::time::Instant::now(),
+            true,
+            |_| None,
+            |id| {
+                with_monitor_dc(&displays.iter().find(|d| d.id == id)?.path, get_device_ramp)
+                    .flatten()
+            },
+            |id, ramp| {
+                displays
+                    .iter()
+                    .find(|d| d.id == id)
+                    .and_then(|d| with_monitor_dc(&d.path, |dc| set_device_ramp(dc, ramp)))
+                    .unwrap_or(false)
+            },
+        );
     }
 }
 
@@ -461,6 +497,48 @@ fn utf16_to_string(units: &[u16]) -> String {
     String::from_utf16_lossy(&units[..len])
 }
 
+pub struct Display {
+    pub id: String,
+    pub path: String,
+    pub label: String,
+}
+pub fn displays() -> Vec<Display> {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    monitor_devices()
+        .into_iter()
+        .map(|path| {
+            let mut info = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            let name = crate::util::wide(&path);
+            let found = unsafe {
+                EnumDisplayDevicesW(
+                    PCWSTR(name.as_ptr()),
+                    0,
+                    &mut info,
+                    windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME,
+                )
+            }
+            .as_bool();
+            let id = utf16_to_string(&info.DeviceID);
+            let label = format!(
+                "{}  {}",
+                path.trim_start_matches(r"\\.\"),
+                utf16_to_string(&info.DeviceString)
+            );
+            Display {
+                id: if found && !id.is_empty() {
+                    id
+                } else {
+                    path.clone()
+                },
+                path,
+                label,
+            }
+        })
+        .collect()
+}
 fn monitor_devices() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let lparam = LPARAM((&mut names as *mut Vec<String>) as isize);
@@ -757,7 +835,7 @@ mod tests {
                 vec!["A".into(), "B".into()],
                 start + std::time::Duration::from_secs(t),
                 t == 60,
-                &night,
+                |_| Some(night),
                 |name| {
                     Some(if t == 0 || (name == "B" && t <= 5) {
                         day
@@ -780,6 +858,41 @@ mod tests {
     }
 
     #[test]
+    fn day_long_dual_monitor_reconnect_restores_originals() {
+        let mut controller = GammaController::default();
+        let start = std::time::Instant::now();
+        let original = [gamma_ramp(6100.), gamma_ramp(6200.)];
+        let night = [gamma_ramp(3200.), gamma_ramp(3700.)];
+        let current = std::cell::RefCell::new(original);
+        let mut writes = 0;
+        for tick in 0..86400 {
+            let ids = if (42000..50000).contains(&tick) {
+                vec!["A".into()]
+            } else {
+                vec!["A".into(), "B".into()]
+            };
+            let index = |name: &str| usize::from(name == "B");
+            controller
+                .sync(
+                    ids,
+                    start + std::time::Duration::from_secs(tick),
+                    false,
+                    |id| (tick < 43200).then(|| night[index(id)]),
+                    |id| Some(current.borrow()[index(id)]),
+                    |id, ramp| {
+                        writes += 1;
+                        current.borrow_mut()[index(id)] = *ramp;
+                        true
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(writes, 4);
+        assert_eq!(current.into_inner(), original);
+        assert!(!controller.is_active());
+    }
+
+    #[test]
     fn unreadable_monitor_is_not_overwritten() {
         let mut controller = GammaController::default();
         assert!(
@@ -788,7 +901,7 @@ mod tests {
                     vec!["A".into()],
                     std::time::Instant::now(),
                     false,
-                    &gamma_ramp(3400.),
+                    |_| Some(gamma_ramp(3400.)),
                     |_| None,
                     |_, _| panic!("unreadable")
                 )
