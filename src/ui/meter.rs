@@ -11,6 +11,10 @@ pub(super) unsafe extern "system" fn meter_wndproc(
     unsafe {
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT => {
+                paint_meter(hwnd, HDC(wparam.0 as *mut std::ffi::c_void));
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -66,9 +70,9 @@ unsafe fn paint_meter(hwnd: HWND, hdc: HDC) {
         FillRect(mem, &rc, bg_brush);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
-        let track_h = scale_logical(16, dpi).min(h / 2).max(8);
+        let track_h = scale_logical(10, dpi).min(h / 2).max(8);
         let margin = scale_logical(6, dpi);
-        let top = (scale_logical(48, dpi)).min(h - track_h - 1).max(0);
+        let top = (h - scale_logical(21, dpi)).min(h - track_h - 1).max(0);
 
         let color = if pct >= 90.0 {
             crate::theme::red()
@@ -102,6 +106,31 @@ unsafe fn paint_meter(hwnd: HWND, hdc: HDC) {
             SelectObject(mem, old_font);
         }
 
+        if let Some(ptr) = parent_app(hwnd) {
+            let prev = SelectObject(mem, HGDIOBJ((*ptr).ui.fonts.group.0));
+            let mut label = if pct >= 90. {
+                "위험"
+            } else if pct >= 70. {
+                "주의"
+            } else {
+                "정상"
+            }
+            .encode_utf16()
+            .collect::<Vec<_>>();
+            let mut bounds = RECT {
+                left: w * 3 / 4,
+                top: 0,
+                right: w,
+                bottom: top,
+            };
+            DrawTextW(
+                mem,
+                &mut label,
+                &mut bounds,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            SelectObject(mem, prev);
+        }
         let null_pen = CreatePen(PS_NULL, 0, windows::Win32::Foundation::COLORREF(0));
         let old_pen = SelectObject(mem, HGDIOBJ(null_pen.0));
 

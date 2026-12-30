@@ -60,9 +60,9 @@ pub fn system_prefers_dark() -> bool {
 
 pub fn bg() -> COLORREF {
     if is_dark() {
-        rgb(30, 30, 30)
+        rgb(21, 26, 35)
     } else {
-        rgb(255, 255, 255)
+        rgb(245, 247, 251)
     }
 }
 
@@ -70,7 +70,7 @@ pub fn text() -> COLORREF {
     if is_dark() {
         rgb(240, 240, 240)
     } else {
-        rgb(32, 32, 32)
+        rgb(32, 43, 60)
     }
 }
 
@@ -78,15 +78,15 @@ pub fn muted() -> COLORREF {
     if is_dark() {
         rgb(160, 160, 160)
     } else {
-        rgb(112, 112, 112)
+        rgb(85, 103, 128)
     }
 }
 
 pub fn accent() -> COLORREF {
     if is_dark() {
-        rgb(77, 163, 255)
+        rgb(101, 166, 250)
     } else {
-        rgb(30, 120, 210)
+        rgb(33, 104, 211)
     }
 }
 
@@ -264,6 +264,14 @@ pub fn replace_brush(brush: &mut windows::Win32::Graphics::Gdi::HBRUSH) {
     }
 }
 
+pub fn surface() -> COLORREF {
+    if is_dark() {
+        rgb(32, 39, 51)
+    } else {
+        rgb(255, 255, 255)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,11 +287,11 @@ mod tests {
         assert_ne!(light_bg, dark_bg);
         assert_ne!(light_text, text());
         assert_ne!(light_list, list_bg());
-        assert_eq!(accent(), rgb(77, 163, 255));
+        assert_eq!(accent(), rgb(101, 166, 250));
         assert_eq!(muted(), rgb(160, 160, 160));
         set_dark(false);
-        assert_eq!(accent(), rgb(30, 120, 210));
-        assert_eq!(bg(), rgb(255, 255, 255));
+        assert_eq!(accent(), rgb(33, 104, 211));
+        assert_eq!(bg(), rgb(245, 247, 251));
     }
 
     #[test]

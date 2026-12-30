@@ -1,6 +1,6 @@
 [package]
 name = "dalbear-cleaner"
-version = "1.0.0"
+version = "1.3.0"
 edition = "2024"
 description = "DalbearCleaner — lightweight Windows tray memory cleaner"
 publish = false

@@ -20,12 +20,13 @@ impl Options {
             .retain(|id, k| id.len() <= 512 && (-1000..=1000).contains(k) && *k % 100 == 0);
     }
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Dashboard {
-    pub top: String,
+    pub top: Vec<Process>,
     pub status: String,
     pub warning: String,
 }
+#[derive(Clone, Debug, PartialEq)]
 pub struct Process {
     pub pid: u32,
     pub name: String,
@@ -79,21 +80,7 @@ impl Tracker {
             }
         }
         rows.sort_unstable_by_key(|p| std::cmp::Reverse(p.ws));
-        dashboard.top = rows
-            .iter()
-            .take(10)
-            .enumerate()
-            .map(|(i, p)| {
-                format!(
-                    "{:02}   {}   {}   ·   PID {}",
-                    i + 1,
-                    format_freed(p.ws),
-                    p.name.chars().take(24).collect::<String>(),
-                    p.pid
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\r\n");
+        dashboard.top = rows.iter().take(10).cloned().collect();
         dashboard.warning = warning;
     }
 }

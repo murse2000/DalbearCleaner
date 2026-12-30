@@ -48,9 +48,22 @@ unsafe extern "system" fn main_wndproc(
                 app.on_command(wparam, lparam);
                 LRESULT(0)
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_GETMINMAXINFO => {
+                let info =
+                    &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO);
+                let widget = app.ui.page == Page::Widget;
+                let (x, y) = ui::window_size(ui::get_dpi(hwnd), true, widget);
+                info.ptMinTrackSize = windows::Win32::Foundation::POINT { x, y };
+                if widget {
+                    info.ptMaxTrackSize = info.ptMinTrackSize;
+                }
+                LRESULT(0)
+            }
             WM_SIZE => {
                 if (wparam.0 as u32) & 0xFFFF == SIZE_MINIMIZED {
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                } else if !app.ui.hwnd.0.is_null() {
+                    ui::layout(&mut app.ui, ui::get_dpi(hwnd));
                 }
                 LRESULT(0)
             }
@@ -107,6 +120,16 @@ unsafe extern "system" fn main_wndproc(
                 app.on_clipboard_update();
                 LRESULT(0)
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_HSCROLL
+                if app.ui.page == Page::Displays
+                    && lparam.0 == app.ui.advanced.get(ui::advanced::SLIDE).0 as isize =>
+            {
+                app.ui.advanced.slide();
+                if wparam.0 & 0xffff != 5 {
+                    app.save_advanced(true);
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 app.on_timer(wparam.0);
                 LRESULT(0)
@@ -143,7 +166,7 @@ unsafe extern "system" fn main_wndproc(
             WM_DRAWITEM => {
                 let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
                 if dis.CtlType == ODT_BUTTON {
-                    ui::draw_nav_item(&app.ui, dis);
+                    ui::draw_button(&app.ui, dis);
                 }
                 LRESULT(1)
             }
@@ -247,6 +270,9 @@ unsafe extern "system" fn main_wndproc(
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
+                if app.ui.page == Page::Displays {
+                    app.ui.advanced.refresh_displays(&app.config_snapshot());
+                }
                 app.shared.request_night_color_refresh();
                 LRESULT(0)
             }
@@ -416,3 +442,6 @@ pub fn run(config: Config, args: AppArgs, startup_warning: Option<String>) -> i3
     }
     code
 }
+
+#[cfg(test)]
+mod render_tests;

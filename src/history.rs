@@ -105,7 +105,7 @@ pub fn row_cells(record: &CleanRecord) -> [String; 4] {
     ]
 }
 
-fn ordinal(s: &str) -> Option<i64> {
+pub(crate) fn ordinal(s: &str) -> Option<i64> {
     let year = s.get(0..4)?.parse::<i32>().ok()?;
     let day = crate::night_color::day_of_year(
         year,

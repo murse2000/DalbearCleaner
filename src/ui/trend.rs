@@ -73,6 +73,10 @@ pub(super) unsafe extern "system" fn trend_wndproc(
     unsafe {
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT => {
+                paint_trend(hwnd, HDC(wparam.0 as *mut std::ffi::c_void));
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);

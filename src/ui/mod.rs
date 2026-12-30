@@ -11,6 +11,7 @@ mod hotkey_window;
 mod log_window;
 mod meter;
 mod trend;
+mod visual;
 
 pub use clipboard_protect::ClipboardProtectWindow;
 pub use clipboard_window::ClipboardWindow;
@@ -149,6 +150,8 @@ pub const ID_BTN_CLIPBOARD_PROTECT: usize = 706;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
+    Widget,
+    Search,
     Smart,
     Displays,
     Stats,
@@ -205,6 +208,9 @@ impl Fonts {
 
 #[derive(Default)]
 pub struct Ui {
+    pub animation: Option<(std::time::Instant, u64, String)>,
+    font_dpi: u32,
+    nav_smart: HWND,
     pub advanced: advanced::Advanced,
     pub hwnd: HWND,
     pub dpi: u32,
@@ -226,13 +232,12 @@ pub struct Ui {
     trend: HWND,
     home_heading: HWND,
     admin_label: HWND,
-    metric_names: [HWND; 4],
-    metric_values: [HWND; 4],
+
     btn_clean: HWND,
     last_report: HWND,
     tray_hint: HWND,
-    footer_hint: HWND,
-    pause_label: HWND,
+
+    pub(crate) pause_label: HWND,
 
     night_heading: HWND,
     grp_night: HWND,
@@ -340,7 +345,13 @@ impl Drop for Ui {
 }
 
 pub fn main_window_style() -> WINDOW_STYLE {
-    WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0)
+    WINDOW_STYLE(
+        windows::Win32::UI::WindowsAndMessaging::WS_THICKFRAME.0
+            | WS_OVERLAPPED.0
+            | WS_CAPTION.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0,
+    )
 }
 
 pub fn register_classes(hinst: HINSTANCE) {
@@ -570,6 +581,9 @@ pub fn create(parent: HWND) -> Ui {
     };
 
     let mut ui = Ui {
+        animation: None,
+        font_dpi: dpi,
+        nav_smart: make_button(parent, "스마트", advanced::SMART, hinst, true),
         advanced: advanced::Advanced::new(parent, hinst),
         hwnd: parent,
         dpi,
@@ -585,35 +599,17 @@ pub fn create(parent: HWND) -> Ui {
 
         history_summary: make_label(parent, "정리 기록이 아직 없습니다", SS_CENTER, hinst),
         history_list: create_history_list(parent, hinst, dpi),
-        btn_history_clear: make_button(parent, "기록 지우기", ID_BTN_HISTORY_CLEAR, hinst, false),
+        btn_history_clear: make_button(parent, "기록 지우기", ID_BTN_HISTORY_CLEAR, hinst, true),
 
         meter,
         trend,
         home_heading: make_label(parent, "메모리 사용량", SS_LEFT, hinst),
-        admin_label: make_label(parent, "관리자 권한으로 실행 중", SS_RIGHT, hinst),
-        metric_names: [
-            make_label(parent, "실제 메모리", SS_LEFT, hinst),
-            make_label(parent, "가상 메모리", SS_LEFT, hinst),
-            make_label(parent, "워킹 셋", SS_LEFT, hinst),
-            make_label(parent, "캐시됨", SS_LEFT, hinst),
-        ],
-        metric_values: [
-            make_label(parent, "-", SS_RIGHT, hinst),
-            make_label(parent, "-", SS_RIGHT, hinst),
-            make_label(parent, "-", SS_RIGHT, hinst),
-            make_label(parent, "-", SS_RIGHT, hinst),
-        ],
-        btn_clean: make_button(parent, "정리하기", ID_BTN_CLEAN, hinst, false),
+        admin_label: make_label(parent, "관리자 권한", SS_RIGHT, hinst),
+        btn_clean: make_button(parent, "정리하기", ID_BTN_CLEAN, hinst, true),
         last_report: make_label(parent, "아직 정리 기록이 없습니다", SS_CENTER, hinst),
         tray_hint: make_label(
             parent,
             tray_hint_text(TrayClickAction::Clean),
-            SS_CENTER,
-            hinst,
-        ),
-        footer_hint: make_label(
-            parent,
-            "메모리 사용량은 1초마다 갱신됩니다.",
             SS_CENTER,
             hinst,
         ),
@@ -707,13 +703,13 @@ pub fn create(parent: HWND) -> Ui {
 
         grp_clipboard: make_group(parent, "클립보드 히스토리", hinst),
         chk_clipboard: make_checkbox(parent, "클립보드 히스토리 사용", ID_CHK_CLIPBOARD, hinst),
-        btn_clipboard_open: make_button(parent, "기록 열기", ID_BTN_CLIPBOARD_OPEN, hinst, false),
+        btn_clipboard_open: make_button(parent, "기록 열기", ID_BTN_CLIPBOARD_OPEN, hinst, true),
         btn_clipboard_protect: make_button(
             parent,
             "보호 설정",
             ID_BTN_CLIPBOARD_PROTECT,
             hinst,
-            false,
+            true,
         ),
         chk_clipboard_pause: make_checkbox(parent, "기록 일시 정지", ID_CHK_CLIPBOARD_PAUSE, hinst),
         chk_clipboard_hotkey: make_checkbox(
@@ -786,16 +782,16 @@ pub fn create(parent: HWND) -> Ui {
         chk_autostart: make_checkbox(parent, "Windows 시작 시 실행", ID_CHK_AUTOSTART, hinst),
         chk_auto_update: make_checkbox(parent, "업데이트 자동 확인", ID_CHK_AUTO_UPDATE, hinst),
         chk_hotkey: make_checkbox(parent, "전역 단축키로 즉시 정리", ID_CHK_HOTKEY, hinst),
-        btn_hotkeys: make_button(parent, "단축키 변경", ID_BTN_HOTKEYS, hinst, false),
-        btn_theme: make_button(parent, "테마: 시스템", ID_BTN_THEME, hinst, false),
+        btn_hotkeys: make_button(parent, "단축키 변경", ID_BTN_HOTKEYS, hinst, true),
+        btn_theme: make_button(parent, "테마: 시스템", ID_BTN_THEME, hinst, true),
         lbl_version: make_label(
             parent,
             &format!("버전 v{}", current_version()),
             SS_LEFT,
             hinst,
         ),
-        btn_update: make_button(parent, "업데이트 확인", ID_BTN_UPDATE, hinst, false),
-        btn_defaults: make_button(parent, "기본값으로", ID_BTN_DEFAULTS, hinst, false),
+        btn_update: make_button(parent, "업데이트 확인", ID_BTN_UPDATE, hinst, true),
+        btn_defaults: make_button(parent, "기본값으로", ID_BTN_DEFAULTS, hinst, true),
         lbl_update_status: make_label(parent, &UpdateState::Idle.status_text(), SS_LEFT, hinst),
     };
 
@@ -808,6 +804,7 @@ impl Ui {
     fn apply_fonts(&self) {
         self.advanced.fonts(&self.fonts);
         unsafe {
+            set_font(self.nav_smart, self.fonts.nav);
             set_font(self.nav_home, self.fonts.nav);
             set_font(self.nav_history, self.fonts.nav);
             set_font(self.nav_night, self.fonts.nav);
@@ -818,13 +815,11 @@ impl Ui {
             set_font(self.btn_history_clear, self.fonts.body);
             set_font(self.home_heading, self.fonts.title);
             set_font(self.admin_label, self.fonts.small);
-            for label in self.metric_names.iter().chain(self.metric_values.iter()) {
-                set_font(*label, self.fonts.body);
-            }
+
             set_font(self.btn_clean, self.fonts.button);
             set_font(self.last_report, self.fonts.body);
             set_font(self.tray_hint, self.fonts.small);
-            set_font(self.footer_hint, self.fonts.small);
+
             set_font(self.pause_label, self.fonts.small);
 
             set_font(self.night_heading, self.fonts.title);
@@ -1064,14 +1059,36 @@ impl Ui {
         enable_window(self.chk_clipboard_pause, clip);
         enable_window(self.cmb_clipboard_retention, clip);
         enable_window(self.cmb_clipboard_max, clip);
+        enable_window(
+            self.advanced.get(advanced::RUN),
+            !cleaning && cfg.targets.any_enabled(),
+        );
         enable_window(self.btn_clean, !cleaning && cfg.targets.any_enabled());
     }
 
     pub fn update_metrics(&self, m: &Metrics) {
-        let texts = metric_value_texts(m);
-        for (label, text) in self.metric_values.iter().zip(texts.iter()) {
-            set_text(*label, text);
+        self.advanced.metrics.set(*m);
+        unsafe {
+            let _ = InvalidateRect(Some(self.advanced.get(advanced::CARDS)), None, false);
         }
+        let pct = m.phys_pct();
+        set_text(
+            self.advanced.get(advanced::USAGE),
+            &format!(
+                "RAM {:.0}%\r\n{} 가용",
+                pct,
+                crate::util::format_freed(m.avail_phys)
+            ),
+        );
+        set_text(
+            self.home_heading,
+            &format!(
+                "메모리   {} / {}",
+                crate::util::format_freed(m.used_phys()),
+                crate::util::format_freed(m.total_phys)
+            ),
+        );
+
         if !self.meter.0.is_null() {
             unsafe {
                 let _ = InvalidateRect(Some(self.meter), None, false);
@@ -1101,6 +1118,19 @@ impl Ui {
 
     pub fn refresh_history(&self, history: &CleanHistory) {
         self.advanced.stats(history);
+        let effect = history
+            .records
+            .first()
+            .and_then(|r| r.delta_30s)
+            .map(|n| {
+                format!(
+                    "30초 후 가용량  {}{}",
+                    if n >= 0 { "+" } else { "−" },
+                    crate::util::format_freed(n.unsigned_abs())
+                )
+            })
+            .unwrap_or_else(|| "30초 후 가용량   —".to_string());
+        set_text(self.advanced.get(advanced::EFFECT), &effect);
         set_text(self.history_summary, &history::summary_text(history));
         if self.history_list.0.is_null() {
             return;
@@ -1144,6 +1174,25 @@ impl Ui {
         }
     }
 
+    pub fn animate(&mut self) -> bool {
+        let Some((start, bytes, final_label)) = &self.animation else {
+            return false;
+        };
+        let t = (start.elapsed().as_secs_f64() / 0.85).min(1.);
+        if t >= 1. {
+            self.set_last_report(final_label);
+            self.animation = None;
+        } else {
+            self.set_last_report(&format!(
+                "정리 완료   +{}",
+                crate::util::format_freed((*bytes as f64 * (1. - (1. - t).powi(3))) as u64)
+            ));
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.btn_clean), None, false);
+        }
+        self.animation.is_some()
+    }
     pub fn set_last_report(&self, text: &str) {
         set_text(self.last_report, text);
     }
@@ -1343,6 +1392,19 @@ impl Ui {
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
         self.advanced.show(page);
+        for n in [
+            self.nav_home,
+            self.nav_smart,
+            self.nav_history,
+            self.nav_night,
+            self.nav_tools,
+            self.nav_settings,
+        ] {
+            show_control(n, page != Page::Widget);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.nav_smart), None, true);
+        }
         let show_home = page == Page::Home;
         let show_history = page == Page::History;
         let show_night = page == Page::Night;
@@ -1353,18 +1415,9 @@ impl Ui {
             self.trend,
             self.home_heading,
             self.admin_label,
-            self.metric_names[0],
-            self.metric_names[1],
-            self.metric_names[2],
-            self.metric_names[3],
-            self.metric_values[0],
-            self.metric_values[1],
-            self.metric_values[2],
-            self.metric_values[3],
             self.btn_clean,
             self.last_report,
             self.tray_hint,
-            self.footer_hint,
             self.pause_label,
         ];
         let history_controls = [
@@ -1464,6 +1517,7 @@ impl Ui {
             self.btn_defaults,
             self.lbl_update_status,
         ];
+
         for hwnd in home {
             show_control(hwnd, show_home);
         }
@@ -1491,43 +1545,65 @@ impl Ui {
 
 pub fn layout(ui: &mut Ui, dpi: u32) {
     let dpi = if dpi < 48 { 96 } else { dpi };
-    if ui.dpi != dpi {
-        let old = std::mem::replace(&mut ui.fonts, Fonts::create(dpi));
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(ui.hwnd, &mut rc);
+    }
+    let size = Grid::new(rc, dpi);
+    let font_dpi = if ui.page == Page::Widget {
+        dpi
+    } else {
+        size.font_dpi(dpi)
+    };
+    ui.dpi = dpi;
+    if ui.font_dpi != font_dpi {
+        ui.font_dpi = font_dpi;
+        let old = std::mem::replace(&mut ui.fonts, Fonts::create(font_dpi));
         ui.dpi = dpi;
         ui.apply_fonts();
         old.delete();
     }
-    ui.advanced.layout(dpi);
+    ui.advanced.layout(size, dpi);
+    if ui.page == Page::Widget {
+        return;
+    }
+    let place_rect = |w, x, y, width, height, _dpi: u32| size.place(w, [x, y, width, height]);
+    let move_control = place_rect;
     let combo_h = 200;
-
-    place_rect(ui.nav_home, 12, 4, 72, 24, dpi);
-    place_rect(ui.nav_history, 88, 4, 72, 24, dpi);
-    place_rect(ui.nav_night, 164, 4, 72, 24, dpi);
-    place_rect(ui.nav_tools, 240, 4, 72, 24, dpi);
-    place_rect(ui.nav_settings, 316, 4, 72, 24, dpi);
+    for (i, w) in [
+        ui.nav_home,
+        ui.nav_smart,
+        ui.nav_history,
+        ui.nav_night,
+        ui.nav_tools,
+        ui.nav_settings,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        place_rect(w, 10 + i as i32 * 64, 4, 60, 24, dpi);
+    }
 
     // Home page.
-    place_rect(ui.home_heading, 20, 34, 210, 20, dpi);
-    place_rect(ui.admin_label, 230, 37, 150, 16, dpi);
+    place_rect(ui.home_heading, 20, 34, 266, 20, dpi);
+    place_rect(ui.admin_label, 290, 37, 90, 16, dpi);
     place_rect(ui.meter, 20, 54, 360, 76, dpi);
     place_rect(ui.trend, 20, 132, 360, 86, dpi);
-    let row_y = [222, 242, 262, 282];
-    for (i, y) in row_y.into_iter().enumerate() {
-        place_rect(ui.metric_names[i], 20, y, 104, 18, dpi);
-        place_rect(ui.metric_values[i], 128, y, 252, 18, dpi);
-    }
     place_rect(ui.btn_clean, 20, 306, 214, 34, dpi);
     place_rect(ui.last_report, 20, 344, 360, 18, dpi);
-    place_rect(ui.tray_hint, 20, 365, 360, 16, dpi);
-    place_rect(ui.footer_hint, 20, 384, 360, 14, dpi);
-    place_rect(ui.pause_label, 20, 401, 360, 16, dpi);
+    place_rect(ui.tray_hint, 20, 386, 360, 16, dpi);
+
+    place_rect(ui.pause_label, 20, 411, 360, 16, dpi);
 
     // History page.
     place_rect(ui.history_summary, 20, 34, 360, 18, dpi);
     place_rect(ui.history_list, 20, 54, 360, 350, dpi);
     place_rect(ui.btn_history_clear, 20, 410, 110, 24, dpi);
     if !ui.history_list.0.is_null() {
-        for (index, width) in history_column_widths(dpi).into_iter().enumerate() {
+        for (index, width) in history_column_widths(size.w * 96 / 400)
+            .into_iter()
+            .enumerate()
+        {
             unsafe {
                 SendMessageW(
                     ui.history_list,
@@ -1662,7 +1738,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.lbl_version, 24, 385, 100, 16, dpi);
     place_rect(ui.btn_defaults, 150, 381, 80, 24, dpi);
     place_rect(ui.btn_update, 238, 381, 124, 24, dpi);
-    place_rect(ui.lbl_update_status, 24, 409, 352, 16, dpi);
+    place_rect(ui.lbl_update_status, 24, 409, 222, 16, dpi);
 
     unsafe {
         let _ = InvalidateRect(Some(ui.meter), None, false);
@@ -1685,38 +1761,85 @@ pub fn get_dpi(hwnd: HWND) -> u32 {
     if dpi < 48 { 96 } else { dpi }
 }
 
-pub fn resize_main_window(hwnd: HWND, dpi: u32) {
+#[derive(Clone, Copy)]
+pub(super) struct Grid {
+    w: u32,
+    h: u32,
+}
+impl Grid {
+    fn new(rc: RECT, dpi: u32) -> Self {
+        Self {
+            w: rc.right.max(scale_logical(400, dpi)) as u32,
+            h: rc.bottom.max(scale_logical(448, dpi)) as u32,
+        }
+    }
+    fn font_dpi(self, dpi: u32) -> u32 {
+        (self.w * 96 / 400).min(self.h * 96 / 448).min(dpi * 5 / 4)
+    }
+    fn place(self, w: HWND, [x, y, width, height]: [i32; 4]) {
+        let sx = |x| (x * self.w as i32 + 200) / 400i32;
+        let sy = |y| (y * self.h as i32 + 224) / 448i32;
+        unsafe {
+            let _ = MoveWindow(
+                w,
+                sx(x),
+                sy(y),
+                sx(x + width) - sx(x),
+                sy(y + height) - sy(y),
+                true,
+            );
+        }
+    }
+}
+pub fn window_size(dpi: u32, compact: bool, widget: bool) -> (i32, i32) {
+    let (width, height) = if widget {
+        (264, 66)
+    } else if compact {
+        (LOGICAL_WIDTH, LOGICAL_HEIGHT)
+    } else {
+        (480, 560)
+    };
     let style = main_window_style();
     let mut rc = RECT {
         left: 0,
         top: 0,
-        right: scale_logical(LOGICAL_WIDTH, dpi),
-        bottom: scale_logical(LOGICAL_HEIGHT, dpi),
+        right: scale_logical(width, dpi),
+        bottom: scale_logical(height, dpi),
     };
     unsafe {
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi);
+    }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+pub fn resize_main_window(hwnd: HWND, dpi: u32, compact: bool, widget: bool) {
+    let (w, h) = window_size(dpi, compact, widget);
+    unsafe {
         let _ = SetWindowPos(
             hwnd,
             None,
             0,
             0,
-            rc.right - rc.left,
-            rc.bottom - rc.top,
+            w,
+            h,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }
 
-pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
+pub fn draw_button(ui: &Ui, dis: &DRAWITEMSTRUCT) {
     unsafe {
         let hdc = dis.hDC;
         let id = dis.CtlID as usize;
+        if visual::draw(ui, dis) {
+            return;
+        }
         let selected = match id {
+            advanced::SMART => ui.page == Page::Smart,
             ID_NAV_HOME => ui.page == Page::Home,
-            ID_NAV_HISTORY => ui.page == Page::History,
-            ID_NAV_NIGHT => ui.page == Page::Night,
+            ID_NAV_HISTORY => matches!(ui.page, Page::History | Page::Stats),
+            ID_NAV_NIGHT => matches!(ui.page, Page::Night | Page::Displays),
             ID_NAV_TOOLS => ui.page == Page::Tools,
-            _ => ui.page == Page::Settings,
+            _ => matches!(ui.page, Page::Settings | Page::Search),
         };
         let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
         let bg = if selected {
@@ -1726,9 +1849,8 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
         } else {
             theme::bg()
         };
-        let brush = CreateSolidBrush(bg);
-        FillRect(hdc, &dis.rcItem, brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+        visual::block(hdc, dis.rcItem, theme::bg(), 1);
+        visual::block(hdc, dis.rcItem, bg, scale_logical(12, ui.dpi));
 
         if selected {
             let line = RECT {
@@ -1753,6 +1875,7 @@ pub fn draw_nav_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
             },
         );
         let title = match id {
+            advanced::SMART => "스마트",
             ID_NAV_HOME => "홈",
             ID_NAV_HISTORY => "기록",
             ID_NAV_NIGHT => "야간",

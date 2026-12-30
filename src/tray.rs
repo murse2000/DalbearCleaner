@@ -96,6 +96,7 @@ pub struct Tray {
     hwnd: HWND,
     icon_normal: HICON,
     icon_cleaning: HICON,
+    percent: Option<u8>,
     added: bool,
     last_tip: String,
 }
@@ -117,6 +118,7 @@ impl Tray {
             hwnd,
             icon_normal: normal,
             icon_cleaning: cleaning,
+            percent: None,
             added: false,
             last_tip: String::new(),
         }
@@ -162,6 +164,7 @@ impl Tray {
             ok
         };
         if ok {
+            self.percent = None;
             self.added = true;
             self.last_tip = tip.to_string();
         }
@@ -180,6 +183,7 @@ impl Tray {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         }
+        self.percent = None;
         self.added = false;
         self.last_tip.clear();
     }
@@ -195,6 +199,23 @@ impl Tray {
         ok
     }
 
+    pub fn set_percent(&mut self, value: Option<u8>) {
+        if self.percent == value || !self.added {
+            return;
+        }
+        let dynamic = value.and_then(number_icon);
+        let mut nid = self.nid_plain(0);
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = dynamic.unwrap_or(self.icon_normal);
+        unsafe {
+            if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                self.percent = value.filter(|_| dynamic.is_some());
+            }
+            if let Some(icon) = dynamic {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
+            }
+        }
+    }
     pub fn set_tip(&mut self, tip: &str) {
         if !self.added || self.last_tip == tip {
             return;
@@ -210,6 +231,7 @@ impl Tray {
 
     /// Switch between the normal (ID 1) and cleaning (ID 2) icons with a new tooltip.
     pub fn set_state(&mut self, cleaning: bool, tip: &str) {
+        self.percent = None;
         if !self.added {
             return;
         }
@@ -243,7 +265,56 @@ impl Tray {
     }
 }
 
-fn load_resource_icon(id: u16) -> Option<HICON> {
+fn number_icon(percent: u8) -> Option<HICON> {
+    const DIGITS: [[u8; 5]; 10] = [
+        [7, 5, 5, 5, 7],
+        [2, 6, 2, 2, 7],
+        [7, 1, 7, 4, 7],
+        [7, 1, 7, 1, 7],
+        [5, 5, 7, 1, 1],
+        [7, 4, 7, 1, 7],
+        [7, 4, 7, 5, 7],
+        [7, 1, 2, 2, 2],
+        [7, 5, 7, 5, 7],
+        [7, 5, 7, 1, 7],
+    ];
+    let digits = percent.min(100).to_string();
+    let scale = if digits.len() == 3 { 2 } else { 4 };
+    let left = (32 - (digits.len() * 4 - 1) * scale) / 2;
+    let top = (32 - 5 * scale) / 2;
+    let mut pixels = [match percent {
+        90.. => 0xffc63636u32,
+        70.. => 0xffa75508,
+        _ => 0xff205ec7,
+    }; 1024];
+    for (n, digit) in digits.bytes().enumerate() {
+        for (y, bits) in DIGITS[(digit - b'0') as usize].iter().enumerate() {
+            for x in 0..3 {
+                if bits & (4 >> x) != 0 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            pixels[(top + y * scale + dy) * 32 + left + (n * 4 + x) * scale + dx] =
+                                0xffffffff;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::CreateIcon(
+            None,
+            32,
+            32,
+            1,
+            32,
+            [0u8; 128].as_ptr(),
+            pixels.as_ptr().cast(),
+        )
+        .ok()
+    }
+}
+pub(crate) fn load_resource_icon(id: u16) -> Option<HICON> {
     unsafe { LoadIconW(Some(current_hinstance()), PCWSTR(id as usize as *const u16)).ok() }
 }
 
@@ -547,6 +618,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn number_icon_draws_upright() {
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx};
+        unsafe {
+            let icon = number_icon(2).unwrap();
+            let dc = CreateCompatibleDC(None);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 32,
+                    biHeight: -32,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp =
+                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            DrawIconEx(dc, 0, 0, icon, 32, 32, 0, None, DI_NORMAL).unwrap();
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), 1024);
+            let upper_right = pixels[12 * 32 + 20] & 0xffffff;
+            let upper_left = pixels[12 * 32 + 12] & 0xffffff;
+            SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
+            DestroyIcon(icon).unwrap();
+            assert_eq!(upper_right, 0xffffff);
+            assert_ne!(upper_left, 0xffffff);
+        }
+    }
+    #[test]
+    fn numeric_icons_cover_every_usage_value() {
+        for pct in 0..=100 {
+            let icon = number_icon(pct).expect("numeric icon");
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon).unwrap();
+            }
+        }
+    }
     #[test]
     fn tooltip_shows_physical_commit_and_working_set_percentages() {
         let tip = format_tooltip(&sample());

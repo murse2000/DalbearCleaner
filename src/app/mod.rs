@@ -256,7 +256,7 @@ impl App {
 
         let dpi = ui::get_dpi(self.hwnd);
         ui::layout(&mut self.ui, dpi);
-        ui::resize_main_window(self.hwnd, dpi);
+        ui::resize_main_window(self.hwnd, dpi, cfg.compact, false);
         self.ui.set_page(Page::Home);
         self.ui.update_cleaning(false);
         self.ui.apply_enabled(&cfg, false);
@@ -1472,6 +1472,50 @@ impl App {
         }
     }
 
+    fn widget(&mut self, mini: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        self.ui
+            .set_page(if mini { Page::Widget } else { Page::Home });
+        let dpi = ui::get_dpi(self.hwnd);
+        ui::resize_main_window(self.hwnd, dpi, self.config_snapshot().compact, mini);
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(if mini { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        ui::layout(&mut self.ui, dpi);
+    }
+    fn save_advanced(&mut self, night: bool) {
+        let mut cfg = self.config_snapshot();
+        let previous = cfg.smart.clone();
+        self.ui.advanced.read(&mut cfg, night);
+        if cfg.smart == previous {
+            return;
+        }
+        if self.update_config(|c| c.smart = cfg.smart) {
+            self.ui.advanced.note(night, "자동 저장됨");
+            if night {
+                *self
+                    .shared
+                    .preview
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.shared.request_night_color_refresh();
+            }
+        } else {
+            let old = self.config_snapshot();
+            self.ui.advanced.open(&old);
+            self.ui.advanced.note(night, "저장 실패 · 이전 값 복구");
+        }
+    }
     fn on_command(&mut self, wparam: WPARAM, _lparam: LPARAM) {
         let id = wparam.0 & 0xFFFF;
         let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -1479,7 +1523,86 @@ impl App {
         use ui::advanced as adv;
         const PRESETS: &str = "ollama.exe,lm studio.exe,llama-server.exe,studio64.exe,unity.exe,rustc.exe,blender.exe,ffmpeg.exe";
         match id {
-            adv::SMART | adv::DISPLAY | adv::STATS if code == BN_CLICKED => {
+            adv::CARDS if code == BN_CLICKED => {
+                let metrics = self.shared.current_metrics();
+                let details = ui::metric_value_texts(&metrics)
+                    .into_iter()
+                    .zip(["실제 메모리", "가상 메모리", "워킹 셋", "캐시"])
+                    .map(|(value, label)| format!("{label}   {value}"))
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                unsafe {
+                    MessageBoxW(
+                        Some(self.hwnd),
+                        PCWSTR(wide(&details).as_ptr()),
+                        w!("메모리 상세"),
+                        windows::Win32::UI::WindowsAndMessaging::MB_OK,
+                    );
+                }
+            }
+            adv::CHART if code == BN_CLICKED => self.ui.set_page(Page::History),
+            adv::RUN if code == BN_CLICKED => self.request_clean(),
+            adv::MINI | adv::OPEN_MINI if code == BN_CLICKED => self.widget(true),
+            adv::EXPAND if code == BN_CLICKED => self.widget(false),
+            adv::COMPACT | adv::NUMERIC if code == BN_CLICKED => {
+                let value = ui::is_checked(self.ui.advanced.get(id));
+                if self.update_config(|c| {
+                    if id == adv::COMPACT {
+                        c.compact = value
+                    } else {
+                        c.numeric_tray = value
+                    }
+                }) {
+                    if id == adv::COMPACT {
+                        ui::resize_main_window(self.hwnd, ui::get_dpi(self.hwnd), value, false);
+                    } else {
+                        self.on_metrics();
+                    }
+                } else {
+                    ui::set_check(self.ui.advanced.get(id), !value);
+                }
+            }
+            adv::QUERY
+                if code == windows::Win32::UI::WindowsAndMessaging::EN_CHANGE
+                    && self.ui.page == Page::Search =>
+            {
+                self.ui.advanced.filter()
+            }
+            adv::HIT..=adv::END if code == BN_CLICKED => {
+                let target = adv::MATCHES[id - adv::HIT].1;
+                self.on_command(WPARAM(target), LPARAM(0));
+            }
+            adv::SORT if code == CBN_SELCHANGE => self.on_metrics(),
+            adv::ROW..=adv::LAST if code == BN_CLICKED => {
+                if let Some(p) = self.ui.advanced.rows.get(id - adv::ROW) {
+                    self.ui.advanced.add_apps(false, &p.name);
+                    self.save_advanced(false);
+                }
+            }
+            adv::RANGE if code == CBN_SELCHANGE => {
+                self.ui.advanced.stats(
+                    &self
+                        .shared
+                        .history
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+            }
+            adv::MAP if code == BN_CLICKED => {
+                self.ui.advanced.next_monitor();
+                self.ui.advanced.select(&self.config_snapshot());
+            }
+            adv::OFFSET if code == CBN_SELCHANGE => {
+                self.save_advanced(true);
+                self.ui.advanced.select(&self.config_snapshot());
+            }
+            adv::APPS | adv::EXCEPTIONS
+                if code == EN_KILLFOCUS && matches!(self.ui.page, Page::Smart | Page::Displays) =>
+            {
+                self.save_advanced(id == adv::EXCEPTIONS)
+            }
+            adv::PROTECT | adv::ADAPTIVE if code == BN_CLICKED => self.save_advanced(false),
+            adv::SMART | adv::DISPLAY | adv::STATS | adv::SEARCH if code == BN_CLICKED => {
                 let cfg = self.config_snapshot();
                 self.ui.advanced.open(&cfg);
                 self.ui.advanced.stats(
@@ -1490,40 +1613,36 @@ impl App {
                         .unwrap_or_else(|e| e.into_inner()),
                 );
                 self.ui.set_page(match id {
+                    adv::SEARCH => Page::Search,
                     adv::SMART => Page::Smart,
                     adv::DISPLAY => Page::Displays,
                     _ => Page::Stats,
                 });
+                if id == adv::SEARCH {
+                    self.ui.advanced.filter();
+                    unsafe {
+                        let _ = SetFocus(Some(self.ui.advanced.get(adv::QUERY)));
+                    }
+                }
+                if id == adv::SMART {
+                    self.on_metrics();
+                }
             }
             adv::MONITOR if code == CBN_SELCHANGE => {
                 self.ui
                     .advanced
                     .select(&self.shared.config.lock().unwrap_or_else(|e| e.into_inner()));
-                self.ui.advanced.note(true, "보정값을 바꾼 뒤 저장하세요");
+                self.ui.advanced.note(true, "보정값 변경 시 자동 저장");
             }
             adv::PICK | adv::EXCEPT if code == BN_CLICKED => {
                 if let Some(name) = ui::pick_running_app(self.hwnd) {
                     self.ui.advanced.add_apps(id == adv::EXCEPT, &name);
+                    self.save_advanced(id == adv::EXCEPT);
                 }
             }
-            adv::PRESETS if code == BN_CLICKED => self.ui.advanced.add_apps(false, PRESETS),
-            adv::SAVE | adv::SAVE_NIGHT if code == BN_CLICKED => {
-                let night = id == adv::SAVE_NIGHT;
-                let mut cfg = self.config_snapshot();
-                self.ui.advanced.read(&mut cfg, night);
-                if self.update_config(|c| c.smart = cfg.smart) {
-                    self.ui.advanced.note(night, "저장 완료");
-                    if night {
-                        *self
-                            .shared
-                            .preview
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = None;
-                        self.shared.request_night_color_refresh();
-                    }
-                } else {
-                    self.ui.advanced.note(night, "저장 실패");
-                }
+            adv::PRESETS if code == BN_CLICKED => {
+                self.ui.advanced.add_apps(false, PRESETS);
+                self.save_advanced(false);
             }
             adv::PREVIEW if code == BN_CLICKED => {
                 if self.shared.is_night_color_paused() {
@@ -1914,14 +2033,41 @@ impl App {
     }
 
     fn on_metrics(&mut self) {
-        if self.ui.page == Page::Smart {
-            self.ui.advanced.update(
-                &self
-                    .shared
-                    .dashboard
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
+        let numeric = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .numeric_tray;
+        if !self.cleaning {
+            self.tray.set_percent(numeric.then(|| {
+                self.shared
+                    .current_metrics()
+                    .phys_pct()
+                    .round()
+                    .clamp(0., 100.) as u8
+            }));
+        }
+        if self.ui.page == Page::Home {
+            let d = self
+                .shared
+                .dashboard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ui::set_text(self.ui.pause_label, &d.status);
+        }
+        if self.ui.page == Page::Smart
+            && unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool()
+            }
+        {
+            let snapshot = self
+                .shared
+                .dashboard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            self.ui.advanced.update(&snapshot);
         }
         let metrics = self.shared.current_metrics();
         self.ui.update_metrics(&metrics);
@@ -1937,6 +2083,7 @@ impl App {
 
     fn on_clean_start(&mut self, _manual: bool) {
         self.cleaning = true;
+        self.ui.animation = None;
         self.ui.update_cleaning(true);
         let cfg = self
             .shared
@@ -1988,6 +2135,17 @@ impl App {
             let time = local_time_hms();
             let label = ui::format_last_report(is_manual, &time, &report);
             self.ui.set_last_report(&label);
+            if report.any_success()
+                && self.ui.page == Page::Home
+                && unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd).as_bool()
+                }
+            {
+                self.ui.animation = Some((Instant::now(), report.freed_bytes, label));
+                unsafe {
+                    SetTimer(Some(self.hwnd), 7813, 40, None);
+                }
+            }
             if is_manual {
                 let text = ui::manual_clean_balloon_text(&report);
                 self.balloon("DalbearCleaner", &text, NIIF_INFO);
@@ -1996,6 +2154,14 @@ impl App {
     }
 
     fn on_timer(&mut self, id: usize) {
+        if id == 7813 {
+            if !self.ui.animate() {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), 7813);
+                }
+            }
+            return;
+        }
         if id == TIMER_INSTALLED_NOTIFY {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_INSTALLED_NOTIFY);

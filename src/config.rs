@@ -35,6 +35,8 @@ pub enum ThemeMode {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub compact: bool,
+    pub numeric_tray: bool,
     pub smart: crate::smart::Options,
     pub auto_clean: AutoCleanConfig,
     pub targets: TargetConfig,
