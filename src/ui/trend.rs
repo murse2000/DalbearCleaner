@@ -3,7 +3,7 @@
 use super::meter::parent_app;
 use super::scale_logical;
 use crate::trend::TREND_SAMPLES;
-use crate::util::format_percent;
+
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
@@ -125,6 +125,10 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
         FillRect(mem, &rc, bg_brush);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
+        use super::visual::{block, rect};
+        use crate::theme::{hero, rgb};
+        let radius = (h / 4).min(w / 10);
+        block(mem, rect(0, -radius, w, h + radius), hero(), radius);
         let old_font = if !font.0.is_null() {
             SelectObject(mem, HGDIOBJ(font.0))
         } else {
@@ -132,42 +136,45 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
         };
         SetBkMode(mem, TRANSPARENT);
 
-        let (left, top, right, bottom) = trend_plot_bounds(w, h, dpi);
+        let (left, top, right, bottom) = trend_plot_bounds(w - w / 24, h - h / 12, dpi);
+        let left = left + w / 44;
+        let right = right + scale_logical(8, dpi);
         if right > left && bottom > top {
-            SetTextColor(mem, crate::theme::muted());
+            SetTextColor(mem, rgb(183, 202, 231));
             draw_label(
                 mem,
-                "최근 60초 실제 메모리 사용률 (%)",
+                "최근 60초",
                 RECT {
                     left,
                     top: scale_logical(1, dpi),
-                    right: w - scale_logical(4, dpi),
+                    right,
                     bottom: scale_logical(18, dpi),
                 },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             if let Some(last) = samples.last() {
-                SetTextColor(mem, crate::theme::accent());
-                let latest = format!("현재 {}", format_percent(f64::from(*last)));
+                SetTextColor(mem, rgb(129, 181, 255));
+                let first = samples.first().copied().unwrap_or(*last);
+                let latest = match (samples.len(), last - first) {
+                    (0..=1, _) => "측정 중".to_owned(),
+                    (_, d) if d.abs() < 0.05 => "변화  0.0%p".to_owned(),
+                    (_, d) => format!("변화  {d:+.1}%p"),
+                };
                 draw_label(
                     mem,
                     &latest,
                     RECT {
                         left: left + scale_logical(120, dpi),
                         top: scale_logical(1, dpi),
-                        right: w - scale_logical(4, dpi),
+                        right,
                         bottom: scale_logical(18, dpi),
                     },
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-                SetTextColor(mem, crate::theme::muted());
+                SetTextColor(mem, rgb(183, 202, 231));
             }
 
-            let grid_pen = CreatePen(
-                PS_SOLID,
-                scale_logical(1, dpi).max(1),
-                crate::theme::track(),
-            );
+            let grid_pen = CreatePen(PS_SOLID, scale_logical(1, dpi).max(1), rgb(48, 67, 100));
             let old_pen = SelectObject(mem, HGDIOBJ(grid_pen.0));
             for step in 0..=4 {
                 let y = bottom - ((bottom - top) as f64 * step as f64 / 4.0).round() as i32;
@@ -198,7 +205,7 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
             }
 
             let x_top = bottom + scale_logical(2, dpi);
-            let x_bottom = h - 1;
+            let x_bottom = h - h / 12;
             draw_label(
                 mem,
                 "-60초",
@@ -235,11 +242,26 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
 
             let points = trend_points(&samples, left, top, right, bottom);
             if points.len() >= 2 {
-                let pen = CreatePen(
-                    PS_SOLID,
-                    scale_logical(2, dpi).max(1),
-                    crate::theme::accent(),
-                );
+                use windows::Win32::Foundation::POINT;
+                use windows::Win32::Graphics::Gdi::{GetStockObject, NULL_PEN, Polygon};
+                let mut area: Vec<_> = points.iter().map(|&(x, y)| POINT { x, y }).collect();
+                area.push(POINT {
+                    x: right,
+                    y: bottom,
+                });
+                area.push(POINT {
+                    x: points[0].0,
+                    y: bottom,
+                });
+                let fill = CreateSolidBrush(rgb(43, 72, 119));
+                let old = SelectObject(mem, HGDIOBJ(fill.0));
+                let pen = SelectObject(mem, GetStockObject(NULL_PEN));
+                let _ = Polygon(mem, &area);
+                SelectObject(mem, pen);
+                SelectObject(mem, old);
+                let _ = DeleteObject(HGDIOBJ(fill.0));
+
+                let pen = CreatePen(PS_SOLID, scale_logical(2, dpi).max(1), rgb(129, 181, 255));
                 let old_pen = SelectObject(mem, HGDIOBJ(pen.0));
                 let _ = MoveToEx(mem, points[0].0, points[0].1, None);
                 for &(x, y) in &points[1..] {
@@ -256,9 +278,7 @@ unsafe fn paint_trend(hwnd: HWND, hdc: HDC) {
                     right: x + dot + 1,
                     bottom: y + dot + 1,
                 };
-                let brush = CreateSolidBrush(crate::theme::accent());
-                FillRect(mem, &dot_rc, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
+                block(mem, dot_rc, rgb(180, 218, 255), dot * 2);
             }
         }
 

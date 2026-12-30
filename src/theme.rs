@@ -60,9 +60,9 @@ pub fn system_prefers_dark() -> bool {
 
 pub fn bg() -> COLORREF {
     if is_dark() {
-        rgb(21, 26, 35)
+        rgb(15, 21, 34)
     } else {
-        rgb(245, 247, 251)
+        rgb(242, 245, 250)
     }
 }
 
@@ -76,7 +76,7 @@ pub fn text() -> COLORREF {
 
 pub fn muted() -> COLORREF {
     if is_dark() {
-        rgb(160, 160, 160)
+        rgb(166, 182, 204)
     } else {
         rgb(85, 103, 128)
     }
@@ -84,17 +84,17 @@ pub fn muted() -> COLORREF {
 
 pub fn accent() -> COLORREF {
     if is_dark() {
-        rgb(101, 166, 250)
+        rgb(145, 174, 255)
     } else {
-        rgb(33, 104, 211)
+        rgb(54, 83, 201)
     }
 }
 
 pub fn accent_soft() -> COLORREF {
     if is_dark() {
-        rgb(36, 58, 85)
+        rgb(39, 56, 92)
     } else {
-        rgb(227, 240, 253)
+        rgb(223, 231, 253)
     }
 }
 
@@ -108,9 +108,9 @@ pub fn pressed() -> COLORREF {
 
 pub fn track() -> COLORREF {
     if is_dark() {
-        rgb(58, 58, 58)
+        rgb(50, 65, 90)
     } else {
-        rgb(230, 234, 240)
+        rgb(220, 227, 238)
     }
 }
 
@@ -128,7 +128,7 @@ pub fn red() -> COLORREF {
 
 pub fn list_bg() -> COLORREF {
     if is_dark() {
-        rgb(37, 37, 40)
+        rgb(27, 36, 54)
     } else {
         rgb(255, 255, 255)
     }
@@ -264,9 +264,24 @@ pub fn replace_brush(brush: &mut windows::Win32::Graphics::Gdi::HBRUSH) {
     }
 }
 
+pub fn hero() -> COLORREF {
+    if is_dark() {
+        rgb(28, 42, 70)
+    } else {
+        rgb(28, 45, 80)
+    }
+}
+pub fn metric(index: usize) -> COLORREF {
+    [
+        rgb(24, 177, 151),
+        rgb(92, 121, 235),
+        rgb(149, 111, 217),
+        rgb(53, 157, 207),
+    ][index]
+}
 pub fn surface() -> COLORREF {
     if is_dark() {
-        rgb(32, 39, 51)
+        rgb(27, 36, 54)
     } else {
         rgb(255, 255, 255)
     }
@@ -287,11 +302,11 @@ mod tests {
         assert_ne!(light_bg, dark_bg);
         assert_ne!(light_text, text());
         assert_ne!(light_list, list_bg());
-        assert_eq!(accent(), rgb(101, 166, 250));
-        assert_eq!(muted(), rgb(160, 160, 160));
+        assert_eq!(accent(), rgb(145, 174, 255));
+        assert_eq!(muted(), rgb(166, 182, 204));
         set_dark(false);
-        assert_eq!(accent(), rgb(33, 104, 211));
-        assert_eq!(bg(), rgb(245, 247, 251));
+        assert_eq!(accent(), rgb(54, 83, 201));
+        assert_eq!(bg(), rgb(242, 245, 250));
     }
 
     #[test]

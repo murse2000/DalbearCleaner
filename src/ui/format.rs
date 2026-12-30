@@ -68,9 +68,9 @@ pub fn manual_clean_balloon_text(report: &CleanReport) -> String {
 
 pub fn tray_hint_text(action: TrayClickAction) -> &'static str {
     match action {
-        TrayClickAction::Clean => "트레이 아이콘을 클릭하면 바로 메모리를 정리합니다.",
-        TrayClickAction::OpenWindow => "트레이 아이콘을 클릭하면 이 창을 엽니다.",
-        TrayClickAction::Nothing => "트레이 아이콘 클릭 동작이 꺼져 있습니다.",
+        TrayClickAction::Clean => "트레이 클릭 시 바로 정리",
+        TrayClickAction::OpenWindow => "트레이 클릭 시 창 열기",
+        TrayClickAction::Nothing => "트레이 클릭이 꺼져 있습니다.",
     }
 }
 

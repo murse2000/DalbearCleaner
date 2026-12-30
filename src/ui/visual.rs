@@ -79,7 +79,7 @@ pub fn bounds(displays: &[crate::night_color::Display]) -> Vec<RECT> {
         })
         .collect()
 }
-fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+pub(super) fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT {
         left: x,
         top: y,
@@ -168,7 +168,7 @@ pub(super) fn block(dc: HDC, r: RECT, color: COLORREF, radius: i32) {
         let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 }
-fn text(
+pub(super) fn text(
     dc: HDC,
     mut r: RECT,
     value: &str,
@@ -304,9 +304,9 @@ pub fn draw(ui: &Ui, dis: &DRAWITEMSTRUCT) -> bool {
             let color = if !unsafe { IsWindowEnabled(dis.hwndItem) }.as_bool() {
                 theme::muted()
             } else if pressed {
-                theme::rgb(24, 84, 175)
+                theme::rgb(42, 66, 170)
             } else {
-                theme::rgb(34, 106, 222)
+                theme::rgb(54, 86, 210)
             };
             block(dc, r, color, h / 2);
             text(
@@ -348,9 +348,11 @@ pub fn draw(ui: &Ui, dis: &DRAWITEMSTRUCT) -> bool {
                 ("캐시", m.cached_bytes),
             ];
             for (i, (name, v)) in values.iter().enumerate() {
-                let x = w * i as i32 / 4;
-                let cw = w / 4 - 4;
-                block(dc, rect(x, 0, cw, h), base, 16);
+                let gap = (w / 60).max(4);
+                let x = (w + gap) * i as i32 / 4;
+                let cw = (w + gap) * (i as i32 + 1) / 4 - x - gap;
+                block(dc, rect(x, 0, cw, h), theme::track(), h / 4);
+                block(dc, rect(x + 1, 1, cw - 2, h - 2), base, h / 4);
                 text(
                     dc,
                     rect(x, 0, cw, h / 3),
@@ -361,22 +363,14 @@ pub fn draw(ui: &Ui, dis: &DRAWITEMSTRUCT) -> bool {
                 );
                 text(
                     dc,
-                    rect(x, h / 3, cw, h / 4),
+                    rect(x, h * 3 / 10, cw, h * 3 / 10),
                     &format_freed(*v),
                     theme::text(),
-                    f.group,
+                    f.title,
                     DT_CENTER,
                 );
                 let max = if i == 1 { m.commit_total } else { m.total_phys };
-                let detail = if i == 1 {
-                    format!(
-                        "{} / {}",
-                        format_percent(m.commit_pct()),
-                        format_freed(m.commit_total)
-                    )
-                } else {
-                    format_percent(*v as f64 * 100.0 / max.max(1) as f64)
-                };
+                let detail = format_percent(*v as f64 * 100.0 / max.max(1) as f64);
                 text(
                     dc,
                     rect(x, h * 7 / 12, cw, h / 4),
@@ -387,7 +381,7 @@ pub fn draw(ui: &Ui, dis: &DRAWITEMSTRUCT) -> bool {
                 );
                 let width = ((cw - 14) as f64 * (*v as f64 / max.max(1) as f64).min(1.)) as i32;
                 block(dc, rect(x + 7, h * 7 / 8, cw - 14, 4), theme::track(), 4);
-                block(dc, rect(x + 7, h * 7 / 8, width, 4), theme::accent(), 4);
+                block(dc, rect(x + 7, h * 7 / 8, width, 4), theme::metric(i), 4);
             }
         }
         MAP => {
@@ -449,7 +443,7 @@ pub fn draw(ui: &Ui, dis: &DRAWITEMSTRUCT) -> bool {
                 text(
                     dc,
                     rect(h + 4, 0, w / 2 - h - 6, h),
-                    &format!("{} · {}", p.name, p.pid),
+                    &format!("{}   ·   {}", p.name, p.pid),
                     theme::text(),
                     f.body,
                     windows::Win32::Graphics::Gdi::DT_LEFT,

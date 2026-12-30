@@ -75,7 +75,7 @@ impl Advanced {
         let mut add = |id, w, page, rect| a.controls.push((id, w, page, rect));
         let button = |label, id| make_button(p, label, id, h, true);
         let label = |text| make_label(p, text, SS_LEFT, h);
-        add(MINI, button("미니 위젯", MINI), Home, [242, 306, 138, 34]);
+        add(MINI, button("미니 위젯", MINI), Home, [250, 306, 132, 36]);
         add(
             DISPLAY,
             button("화면별 설정", DISPLAY),
@@ -119,13 +119,13 @@ impl Advanced {
             CARDS,
             custom("메모리 상세", CARDS),
             Home,
-            [18, 220, 364, 78],
+            [18, 222, 364, 75],
         );
         add(
             EFFECT,
             make_label(p, "", SS_CENTER, h),
             Home,
-            [18, 365, 364, 18],
+            [18, 377, 364, 18],
         );
         add(
             SEARCH,

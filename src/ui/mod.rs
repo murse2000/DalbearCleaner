@@ -46,11 +46,11 @@ use std::mem::size_of;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
     FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_NULL, RoundRect, SRCCOPY, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RoundRect, SRCCOPY, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{
@@ -67,15 +67,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_OWNERDRAW, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
-    ES_AUTOHSCROLL, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetParent,
-    GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
-    IsWindowVisible, LoadCursorW, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, ES_AUTOHSCROLL,
+    GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetParent, GetWindow,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsWindowVisible,
+    LoadCursorW, MoveWindow, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -179,10 +178,10 @@ impl Fonts {
         Self {
             title: make_font(14, FW_BOLD.0 as i32, dpi),
             group: make_font(12, FW_SEMIBOLD.0 as i32, dpi),
-            body: make_font(11, FW_NORMAL.0 as i32, dpi),
-            small: make_font(10, FW_NORMAL.0 as i32, dpi),
+            body: make_font(12, FW_NORMAL.0 as i32, dpi),
+            small: make_font(11, FW_NORMAL.0 as i32, dpi),
             button: make_font(14, FW_BOLD.0 as i32, dpi),
-            big: make_font(34, FW_BOLD.0 as i32, dpi),
+            big: make_font(33, FW_BOLD.0 as i32, dpi),
             nav: make_font(12, FW_BOLD.0 as i32, dpi),
         }
     }
@@ -604,16 +603,25 @@ pub fn create(parent: HWND) -> Ui {
         meter,
         trend,
         home_heading: make_label(parent, "메모리 사용량", SS_LEFT, hinst),
-        admin_label: make_label(parent, "관리자 권한", SS_RIGHT, hinst),
-        btn_clean: make_button(parent, "정리하기", ID_BTN_CLEAN, hinst, true),
+        admin_label: make_label(
+            parent,
+            if unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() } {
+                "관리자 권한"
+            } else {
+                "일반 권한"
+            },
+            SS_RIGHT,
+            hinst,
+        ),
+        btn_clean: make_button(parent, "메모리 정리", ID_BTN_CLEAN, hinst, true),
         last_report: make_label(parent, "아직 정리 기록이 없습니다", SS_CENTER, hinst),
         tray_hint: make_label(
             parent,
             tray_hint_text(TrayClickAction::Clean),
-            SS_CENTER,
+            SS_RIGHT,
             hinst,
         ),
-        pause_label: make_label(parent, "", SS_CENTER, hinst),
+        pause_label: make_label(parent, "", SS_LEFT, hinst),
 
         night_heading: make_label(parent, "야간 색온도", SS_LEFT, hinst),
         grp_night: make_group(parent, "시간 기반 색온도", hinst),
@@ -1111,7 +1119,7 @@ impl Ui {
             if cleaning {
                 "정리 중..."
             } else {
-                "정리하기"
+                "메모리 정리"
             },
         );
     }
@@ -1581,19 +1589,19 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     .into_iter()
     .enumerate()
     {
-        place_rect(w, 10 + i as i32 * 64, 4, 60, 24, dpi);
+        place_rect(w, 12 + i as i32 * 63, 5, 60, 24, dpi);
     }
 
     // Home page.
-    place_rect(ui.home_heading, 20, 34, 266, 20, dpi);
-    place_rect(ui.admin_label, 290, 37, 90, 16, dpi);
-    place_rect(ui.meter, 20, 54, 360, 76, dpi);
-    place_rect(ui.trend, 20, 132, 360, 86, dpi);
-    place_rect(ui.btn_clean, 20, 306, 214, 34, dpi);
-    place_rect(ui.last_report, 20, 344, 360, 18, dpi);
-    place_rect(ui.tray_hint, 20, 386, 360, 16, dpi);
+    place_rect(ui.home_heading, 18, 36, 265, 20, dpi);
+    place_rect(ui.admin_label, 290, 40, 92, 16, dpi);
+    place_rect(ui.meter, 18, 61, 364, 69, dpi);
+    place_rect(ui.trend, 18, 130, 364, 84, dpi);
+    place_rect(ui.btn_clean, 18, 306, 224, 36, dpi);
+    place_rect(ui.last_report, 18, 354, 364, 18, dpi);
+    place_rect(ui.tray_hint, 148, 415, 234, 17, dpi);
 
-    place_rect(ui.pause_label, 20, 411, 360, 16, dpi);
+    place_rect(ui.pause_label, 18, 415, 130, 17, dpi);
 
     // History page.
     place_rect(ui.history_summary, 20, 34, 360, 18, dpi);
@@ -1617,7 +1625,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
 
     // Night color page.
     place_rect(ui.night_heading, 16, 34, 230, 20, dpi);
-    place_rect(ui.grp_night, 12, 58, 376, 312, dpi);
+    place_rect(ui.grp_night, 18, 58, 364, 15, dpi);
     place_rect(ui.chk_night_enabled, 24, 76, 352, 18, dpi);
     place_rect(ui.lbl_night_mode, 24, 102, 64, 16, dpi);
     move_control(ui.cmb_night_mode, 94, 99, 140, combo_h, dpi);
@@ -1638,13 +1646,13 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.lbl_night_note, 24, 246, 352, 54, dpi);
     place_rect(ui.lbl_night_note2, 24, 302, 352, 28, dpi);
     place_rect(ui.lbl_night_note3, 24, 332, 352, 28, dpi);
-    place_rect(ui.grp_night_pause, 12, 376, 376, 66, dpi);
+    place_rect(ui.grp_night_pause, 18, 376, 364, 15, dpi);
     place_rect(ui.chk_night_fullscreen, 24, 396, 352, 18, dpi);
     place_rect(ui.chk_night_pause_hotkey, 24, 420, 352, 18, dpi);
 
     // Tools page.
     place_rect(ui.tools_heading, 16, 34, 368, 20, dpi);
-    place_rect(ui.grp_keep_awake, 12, 58, 376, 164, dpi);
+    place_rect(ui.grp_keep_awake, 18, 58, 364, 15, dpi);
     place_rect(ui.chk_keep_awake, 24, 74, 352, 18, dpi);
     place_rect(ui.chk_keep_display, 24, 96, 352, 18, dpi);
     place_rect(ui.lbl_keep_duration, 24, 120, 64, 16, dpi);
@@ -1653,7 +1661,7 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.lbl_keep_note, 24, 162, 352, 28, dpi);
     place_rect(ui.lbl_keep_status, 24, 194, 352, 18, dpi);
 
-    place_rect(ui.grp_clipboard, 12, 228, 376, 214, dpi);
+    place_rect(ui.grp_clipboard, 18, 228, 364, 15, dpi);
     place_rect(ui.chk_clipboard, 24, 246, 352, 18, dpi);
     place_rect(ui.btn_clipboard_open, 24, 268, 110, 26, dpi);
     place_rect(ui.chk_clipboard_pause, 144, 272, 92, 18, dpi);
@@ -1667,9 +1675,9 @@ pub fn layout(ui: &mut Ui, dpi: u32) {
     place_rect(ui.lbl_clipboard_status, 24, 416, 352, 18, dpi);
 
     // Settings page: three group boxes.
-    place_rect(ui.grp_auto, 12, 32, 376, 134, dpi);
-    place_rect(ui.grp_targets, 12, 170, 376, 114, dpi);
-    place_rect(ui.grp_general, 12, 288, 376, 144, dpi);
+    place_rect(ui.grp_auto, 18, 32, 364, 15, dpi);
+    place_rect(ui.grp_targets, 18, 170, 364, 15, dpi);
+    place_rect(ui.grp_general, 18, 288, 364, 15, dpi);
 
     let auto_rows = [50, 69, 88, 107, 126, 145];
     for (chk, cmb, lbl, y) in [
@@ -1851,18 +1859,6 @@ pub fn draw_button(ui: &Ui, dis: &DRAWITEMSTRUCT) {
         };
         visual::block(hdc, dis.rcItem, theme::bg(), 1);
         visual::block(hdc, dis.rcItem, bg, scale_logical(12, ui.dpi));
-
-        if selected {
-            let line = RECT {
-                left: dis.rcItem.left + 8,
-                top: dis.rcItem.bottom - 3,
-                right: dis.rcItem.right - 8,
-                bottom: dis.rcItem.bottom - 1,
-            };
-            let accent = CreateSolidBrush(theme::accent());
-            FillRect(hdc, &line, accent);
-            let _ = DeleteObject(HGDIOBJ(accent.0));
-        }
 
         let old_font = SelectObject(hdc, HGDIOBJ(ui.fonts.nav.0));
         SetBkMode(hdc, TRANSPARENT);

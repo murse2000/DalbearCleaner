@@ -70,106 +70,82 @@ unsafe fn paint_meter(hwnd: HWND, hdc: HDC) {
         FillRect(mem, &rc, bg_brush);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
 
-        let track_h = scale_logical(10, dpi).min(h / 2).max(8);
-        let margin = scale_logical(6, dpi);
-        let top = (h - scale_logical(21, dpi)).min(h - track_h - 1).max(0);
-
-        let color = if pct >= 90.0 {
-            crate::theme::red()
-        } else if pct >= 70.0 {
-            crate::theme::orange()
+        use super::visual::{block, rect, text};
+        use crate::theme::{hero, rgb};
+        use windows::Win32::Graphics::Gdi::{DT_LEFT, DT_RIGHT};
+        let pad = w / 24;
+        let radius = (h / 3).min(w / 10);
+        block(mem, rect(0, 0, w, h + radius), hero(), radius);
+        let bar = (h / 14).max(4);
+        let y = h - bar - h / 9;
+        let (status, color) = if pct >= 90. {
+            ("위험", rgb(255, 142, 145))
+        } else if pct >= 70. {
+            ("주의", rgb(255, 202, 113))
         } else {
-            crate::theme::accent()
+            ("정상", rgb(104, 228, 199))
         };
-
-        let old_font = if !font.0.is_null() {
-            SelectObject(mem, HGDIOBJ(font.0))
-        } else {
-            HGDIOBJ::default()
-        };
-        SetBkMode(mem, TRANSPARENT);
-        SetTextColor(mem, color);
-        let mut pct_text: Vec<u16> = format_percent(pct).encode_utf16().collect();
-        let mut text_rc = RECT {
-            left: rc.left,
-            top: rc.top,
-            right: rc.right,
-            bottom: top.saturating_sub(2).max(rc.top + 1),
-        };
-        DrawTextW(
+        text(
             mem,
-            &mut pct_text,
-            &mut text_rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            rect(pad, 0, w / 2, y),
+            &format_percent(pct),
+            rgb(250, 252, 255),
+            font,
+            DT_LEFT,
         );
-        if !old_font.0.is_null() {
-            SelectObject(mem, old_font);
-        }
-
         if let Some(ptr) = parent_app(hwnd) {
-            let prev = SelectObject(mem, HGDIOBJ((*ptr).ui.fonts.group.0));
-            let mut label = if pct >= 90. {
-                "위험"
-            } else if pct >= 70. {
-                "주의"
-            } else {
-                "정상"
-            }
-            .encode_utf16()
-            .collect::<Vec<_>>();
-            let mut bounds = RECT {
-                left: w * 3 / 4,
-                top: 0,
-                right: w,
-                bottom: top,
-            };
-            DrawTextW(
+            let fonts = (*ptr).ui.fonts;
+            let badge_w = scale_logical(56, dpi).min(w / 5);
+            let badge_h = scale_logical(23, dpi).min(y);
+            let x = w - pad - badge_w;
+            let top = (y - badge_h) / 2;
+            block(
                 mem,
-                &mut label,
-                &mut bounds,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                rect(x, top, badge_w, badge_h),
+                rgb(47, 66, 97),
+                badge_h,
             );
-            SelectObject(mem, prev);
+            block(
+                mem,
+                rect(
+                    x + badge_w / 6,
+                    y / 2 - badge_h / 8,
+                    badge_h / 4,
+                    badge_h / 4,
+                ),
+                color,
+                badge_h,
+            );
+            text(
+                mem,
+                rect(x + badge_w / 4, top, badge_w * 7 / 10, badge_h),
+                status,
+                color,
+                fonts.group,
+                DT_CENTER,
+            );
+            text(
+                mem,
+                rect(w / 2, 0, x - w / 2 - pad / 2, y),
+                "메모리 상태",
+                rgb(191, 207, 233),
+                fonts.body,
+                DT_RIGHT,
+            );
         }
-        let null_pen = CreatePen(PS_NULL, 0, windows::Win32::Foundation::COLORREF(0));
-        let old_pen = SelectObject(mem, HGDIOBJ(null_pen.0));
-
-        let track_brush = CreateSolidBrush(crate::theme::track());
-        let old_brush = SelectObject(mem, HGDIOBJ(track_brush.0));
-        let _ = RoundRect(
+        let length = w - 2 * pad;
+        block(mem, rect(pad, y, length, bar), rgb(60, 80, 115), bar);
+        block(
             mem,
-            margin,
-            top,
-            w - margin,
-            top + track_h,
-            track_h,
-            track_h,
+            rect(
+                pad,
+                y,
+                (pct.clamp(0., 100.) * length as f64 / 100.).round() as i32,
+                bar,
+            ),
+            color,
+            bar,
         );
-
-        let inner = (w - 2 * margin).max(1);
-        let fill = ((inner as f64 * pct.clamp(0.0, 100.0)) / 100.0).round() as i32;
-        if fill > 0 {
-            let fill_w = fill.max(track_h).min(inner);
-            let fill_brush = CreateSolidBrush(color);
-            let prev = SelectObject(mem, HGDIOBJ(fill_brush.0));
-            let _ = RoundRect(
-                mem,
-                margin,
-                top,
-                margin + fill_w,
-                top + track_h,
-                track_h,
-                track_h,
-            );
-            SelectObject(mem, prev);
-            let _ = DeleteObject(HGDIOBJ(fill_brush.0));
-        }
-
-        SelectObject(mem, old_brush);
-        SelectObject(mem, old_pen);
-        let _ = DeleteObject(HGDIOBJ(track_brush.0));
-        let _ = DeleteObject(HGDIOBJ(null_pen.0));
-
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old_bmp);
         let _ = DeleteObject(HGDIOBJ(bmp.0));

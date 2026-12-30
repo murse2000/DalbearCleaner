@@ -73,8 +73,8 @@ pub(super) fn make_checkbox(parent: HWND, text: &str, id: usize, hinst: HINSTANC
 }
 
 pub(super) fn make_group(parent: HWND, text: &str, hinst: HINSTANCE) -> HWND {
-    let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32);
-    unsafe { create_control(parent, w!("BUTTON"), text, style, 0, hinst) }
+    // Native group boxes keep a black caption even on our dark background.
+    make_label(parent, text, SS_LEFT, hinst)
 }
 
 pub(super) fn make_button(
